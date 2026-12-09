@@ -286,6 +286,7 @@ def test_add_identifier_flow_opens_dialog_with_keri_v2_salt(qapp):
 
 
 def test_locksmith_config_resalt_uses_keri_v2_salter():
+    from keri.core.signing import Salter
     from locksmith.core.configing import LocksmithConfig
 
     config = LocksmithConfig()
@@ -293,7 +294,7 @@ def test_locksmith_config_resalt_uses_keri_v2_salter():
     try:
         salt = config.resalt()
 
-        assert len(salt) == 21
+        assert len(Salter(qb64=salt).raw) == 16
         assert config.salt == salt
     finally:
         config.salt = old_salt

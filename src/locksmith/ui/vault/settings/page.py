@@ -526,7 +526,7 @@ class SettingsPage(QWidget):
         label.setStyleSheet(f"font-size: 16px; color: {colors.TEXT_PRIMARY};")
         row.addWidget(label)
 
-        self.salt_field = FloatingLabelLineEdit("Salt", password_mode=True)
+        self.salt_field = FloatingLabelLineEdit("Optional (random if blank)", password_mode=True)
         self.salt_field.setText(self.config.salt)
         self.salt_field.setFixedWidth(300)
         self.salt_field.line_edit.textChanged.connect(self._on_salt_changed)
@@ -535,7 +535,7 @@ class SettingsPage(QWidget):
         # Resalt button
         resalt_button = LocksmithIconButton(
             icon_path=":/assets/material-icons/refresh.svg",
-            tooltip="Generate new salt"
+            tooltip="Generate a fixed override salt for new vaults"
         )
         resalt_button.clicked.connect(self._on_resalt)
         row.addWidget(resalt_button)
