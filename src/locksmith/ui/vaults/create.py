@@ -9,14 +9,11 @@ from PySide6.QtCore import Signal, Qt, QPropertyAnimation, QEasingCurve
 from PySide6.QtWidgets import QWidget, QVBoxLayout, QLabel, QHBoxLayout
 from keri import help
 from keri import kering
-from keri.app import habbing
-from keri.core import signing
-from keri.db.basing import OobiRecord
 from keri.acdc import registraring
+from keri.db.basing import OobiRecord
 
 from locksmith.core import otping
-from locksmith.core.crypto import stretch_password_to_passcode
-from locksmith.core.habbing import format_bran
+from locksmith.core.habbing import create_habery
 from locksmith.db.basing import LocksmithBaser
 from locksmith.ui import colors
 from locksmith.ui.toolkit.widgets import (
@@ -148,54 +145,43 @@ class CreateVaultDialog(LocksmithDialog):
             self.show_error("Please enter a vault name.")
             return
 
-        # if not passcode:
-        #     self.show_error("Please enter a passcode.")
-        #     return
-
-        # Format and stretch passcode using Argon2
-        bran = ''
-        if passcode:
-            formatted = format_bran(passcode)
-            bran = stretch_password_to_passcode(formatted)
-
         try:
             # Clear any previous errors
             self.clear_error()
 
-            # Create habery with passcode
             logger.info(f"Creating vault: {name}")
 
-            # Prepare kwargs for Habery creation
-            kwa = dict()
-            kwa['salt'] = signing.Salter(raw=self.config.salt.encode('utf-8')).qb64
-            kwa['bran'] = bran
-            kwa['algo'] = self.config.algo
-            kwa['tier'] = self.config.tier
-
-            # Create the Habery
             is_temp = self.config.temp
-            hby = habbing.Habery(
+            hby = create_habery(
                 name=name,
                 base=self.config.base,
+                passcode=passcode,
                 temp=is_temp,
-                **kwa,
+                salt=self.config.salt,
+                tier=self.config.tier,
+                algo=self.config.algo,
             )
 
             # Add default OOBIs (skip if not yet configured)
-            obr = OobiRecord(date=help.nowIso8601())
-            if self.config.root_oobi:
-                hby.db.oobis.put(keys=(self.config.root_oobi,), val=obr)
-            if self.config.api_oobi:
-                hby.db.oobis.put(keys=(self.config.api_oobi,), val=obr)
+            try:
+                obr = OobiRecord(date=help.nowIso8601())
+                if self.config.root_oobi:
+                    hby.db.oobis.put(keys=(self.config.root_oobi,), val=obr)
+                if self.config.api_oobi:
+                    hby.db.oobis.put(keys=(self.config.api_oobi,), val=obr)
+
+                if is_temp:
+                    # Temp vaults: immediately open (they can't be found on disk later)
+                    from locksmith.core.vaulting import run_vault_controller
+                    rgy = registraring.Regery(hby=hby, name=hby.name, base=self.config.base, temp=True)
+                    vault, qtask = run_vault_controller(app=self.app, hby=hby, rgy=rgy)
+            except Exception:
+                hby.close()
+                raise
 
             if is_temp:
-                # Temp vaults: immediately open (they can't be found on disk later)
-                from locksmith.core.vaulting import run_vault_controller
-                rgy = registraring.Regery(hby=hby, name=hby.name, base=self.config.base, temp=True)
-                vault, qtask = run_vault_controller(app=self.app, hby=hby, rgy=rgy)
                 self.app.open_vault(name=name, vault=vault, qtask=qtask)
                 logger.info(f"Temp vault opened: {name}")
-                # Save OTP if enabled
                 if self._otp_enabled and self._otp_secret:
                     otping.save_otp_secret(vault_name=name, secret=self._otp_secret)
                 self.vault_opened.emit(name)
@@ -232,7 +218,7 @@ class CreateVaultDialog(LocksmithDialog):
 
         except ValueError as ex:
             logger.error(f"Value error creating vault: {ex}")
-            self.show_error(f"Invalid input: {str(ex)}")
+            self.show_error(str(ex))
 
         except Exception as ex:
             logger.exception(f"Error creating vault: {ex}")

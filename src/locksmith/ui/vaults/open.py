@@ -10,8 +10,7 @@ from keri import help
 from keri import kering
 
 from locksmith.core import otping
-from locksmith.core.crypto import stretch_password_to_passcode
-from locksmith.core.habbing import format_bran, open_hby, keystore_exists, is_vault_encrypted
+from locksmith.core.habbing import open_hby, vault_bran
 from locksmith.ui import colors
 from locksmith.ui.toolkit.widgets import (
     LocksmithDialog,
@@ -144,48 +143,18 @@ class OpenVaultDialog(LocksmithDialog):
                 self.show_error("Invalid 2FA code. Please try again.")
                 return
 
-        # Format and stretch passcode using Argon2
-        bran = format_bran(passcode)
-        if bran:
-            bran = stretch_password_to_passcode(bran)
-
-        # if len(bran) < 21:
-        #     self.show_error("Passcode is too short.")
-        #     return
-
         try:
             # Clear any previous errors
             self.clear_error()
 
             logger.info(f"Opening vault: {self.vault_name}")
 
-            # Check if keystore exists
-            if not keystore_exists(self.vault_name, self.config.base):
-                self.show_error("Vault does not exist.")
-                return
-
-            # Check if vault is encrypted
-            is_encrypted = is_vault_encrypted(self.vault_name, self.config.base)
-            
-            # If user provided a password but vault is NOT encrypted, ignore it
-            # This prevents accidental encryption of open vaults
-            if passcode and not is_encrypted:
-                logger.warning(f"Vault {self.vault_name} is unencrypted. Ignoring provided passcode.")
-                bran = None
-            elif passcode:
-                # Use the stretched passcode
-                pass  # bran is already set
-            else:
-                bran = None
-
-            # Open the habery and create vault
-            # Pass None for bran when no passcode (KERI treats "" and None differently)
+            bran = vault_bran(self.vault_name, self.config.base, passcode)
             vault, qtask = open_hby(
                 name=self.vault_name,
                 base=self.config.base,
                 bran=bran,
                 app=self.app,
-                salt=self.config.salt
             )
 
             # Store vault in application
@@ -205,7 +174,7 @@ class OpenVaultDialog(LocksmithDialog):
 
         except ValueError as ex:
             logger.error(f"Value error opening vault: {ex}")
-            self.show_error(f"Invalid input: {str(ex)}")
+            self.show_error(str(ex))
 
         except Exception as ex:
             logger.exception(f"Error opening vault: {ex}")

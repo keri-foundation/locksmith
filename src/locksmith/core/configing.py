@@ -70,7 +70,7 @@ class LocksmithConfig:
 
     # Vault creation parameters (defaults for new vaults/identifiers)
     temp: bool = False  # Temporary datastore (data cleared on app exit)
-    salt: str = "0123456789abcdef"  # Default salt for key derivation
+    salt: str = ""  # An empty override gives each new vault a random signing root.
     algo: str = "salty"  # Algorithm for key derivation
     tier: str = "low"  # Security tier for key derivation
     base: str = ""  # Storage base shared by this wallet's databases
@@ -159,8 +159,8 @@ class LocksmithConfig:
         Generate a new random salt for key derivation.
         
         Returns:
-            str: New 21-character random salt
+            str: New fully qualified 128-bit salt
         """
         from keri.core import signing
-        self.salt = signing.Salter().qb64[2:23]
+        self.salt = signing.Salter().qb64
         return self.salt

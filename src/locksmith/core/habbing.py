@@ -4,101 +4,141 @@ locksmith.core.habs module
 
 Functions for working with KERI Haberies (habbing instances)
 """
+import secrets
+from contextlib import closing, contextmanager
+from pathlib import Path
+
 from hio.base import doing
-from keri import help
-from keri import kering
-from keri.app import habbing, keeping, delegating
+from keri import help, kering
+from keri.acdc import registraring
+from keri.app import delegating, habbing, keeping
 from keri.core import coring, signing
 from keri.core.serdering import SerderKERI
-from keri.acdc import registraring
+from PySide6.QtCore import QLockFile
 
+from locksmith.core.crypto import bran_signer, stretch_password_to_passcode
+from locksmith.core.grouping import GroupMultisigInceptDoer
 from locksmith.core.messaging import unpublished_mailboxes
 from locksmith.core.vaulting import run_vault_controller
-from locksmith.core.grouping import GroupMultisigInceptDoer
 
 logger = help.ogler.getLogger(__name__)
 
 
-def format_bran(bran):
+def _signing_root(salt):
+    if not salt:
+        return signing.Salter()
+    raw = salt.encode() if isinstance(salt, str) else salt
+    if len(raw) == 16:
+        return signing.Salter(raw=raw)
+    if len(raw) == 24:
+        try:
+            return signing.Salter(qb64b=raw)
+        except (kering.KeriError, ValueError):
+            pass
+    raise ValueError("Enter a 16-byte signing salt or a fully qualified KERI salt.")
+
+
+def _password_bran(passcode, salt):
+    if not passcode:
+        raise ValueError("Enter a passcode.")
+    password = passcode.replace("-", "")
+    if not password:
+        raise ValueError("Enter a passcode with at least one character other than a dash.")
+    return stretch_password_to_passcode(password, salt)
+
+
+@contextmanager
+def _opening_keeper(name, base, temp=False):
+    """Serialize startup until Habery has created its first signing identifier.
+
+    Habery owns the open keeper on success. Close it here if startup fails.
     """
-    Format bran (passcode) by removing dashes.
-
-    Args:
-        bran (str): The passcode to format
-
-    Returns:
-        str: Formatted passcode
-    """
-    if bran:
-        bran = bran.replace('-', '')
-    return bran
-
-
-def check_passcode(name, base, bran, salt=None, tier=None, pidx=None, algo=None, seed=None):
-    """
-    Check if a passcode is valid for a given keystore.
-
-    Args:
-        name (str): Name of the keystore
-        base (str): Base directory for the keystore
-        bran (str): Passcode
-        salt (str, optional): Salt for signing keys
-        tier (str, optional): Tier for key derivation
-        pidx (int, optional): Path index
-        algo (str, optional): Algorithm
-        seed (str, optional): Seed
-
-    Raises:
-        kering.AuthError: If passcode is incorrect
-        ValueError: If bran is too short
-    """
-    ks = keeping.Keeper(name=name, base=base, temp=False, reopen=True)
-    aeid = ks.gbls.get('aeid')
-
-    if bran and not seed:  # create seed from stretch of bran as salt
-        if len(bran) < 21:
-            raise ValueError('Bran (passcode seed material) too short.')
-        bran = coring.MtrDex.Salt_128 + 'A' + bran[:21]  # qb64 salt for seed
-        signer = signing.Salter(qb64=bran).signer(transferable=False, tier=None, temp=None)
-        seed = signer.qb64
-        if not aeid:  # aeid must not be empty event on initial creation
-            aeid = signer.verfer.qb64  # lest it remove encryption
-
-    if salt is None:  # salt for signing keys not aeid seed
-        salt = signing.Salter(raw=b'0123456789abcdef').qb64
-    else:
-        # If salt is the default hex string from config, treat as raw bytes
-        if salt == "0123456789abcdef":
-            salt = signing.Salter(raw=b'0123456789abcdef').qb64
-        else:
-            try:
-                salt = signing.Salter(qb64=salt).qb64
-            except kering.UnexpectedCodeError:
-                # Fallback: try treating as raw bytes if qb64 fails
-                # This handles cases where config might have a raw string that looks like code
-                if isinstance(salt, str):
-                   salt = signing.Salter(raw=salt.encode("utf-8")).qb64
-                else:
-                   salt = signing.Salter(raw=salt).qb64
-
+    ks = keeping.Keeper(name=name, base=base, temp=temp, reopen=True)
+    lock = QLockFile(str(Path(ks.path) / 'locksmith-init.lock'))
+    lock.setStaleLockTime(0)
     try:
-        keeping.Manager(ks=ks, seed=seed, aeid=aeid, pidx=pidx, algo=algo, salt=salt, tier=tier)
-    except kering.AuthError as ex:
-        raise ex
+        if not lock.tryLock(0):
+            raise ValueError("Vault is busy. Try again.")
+        yield ks
+    except BaseException:
+        if temp and lock.isLocked():
+            lock.unlock()
+        if ks.opened:
+            ks.close(clear=temp)
+        raise
     finally:
-        ks.close()
+        if lock.isLocked():
+            lock.unlock()
+
+
+def _initialize_keeper(ks, root, bran, tier=None, algo=None, passcode_salt=None):
+    """Write the signing root and its encryption parameters in one transaction."""
+    aeid = ''
+    seed = None
+    if bran:
+        signer = bran_signer(bran, tier, temp=ks.temp)
+        aeid = signer.verfer.qb64
+        seed = signer.qb64
+        # Keripy otherwise writes the root to an LMDB page before encrypting it.
+        root = signing.Encrypter(verkey=aeid).encrypt(prim=root)
+
+    with ks.env.begin(write=True, db=ks.gbls.sdb) as txn:
+        txn.put(b'salt', root.qb64b)
+        txn.put(b'aeid', aeid.encode())
+        txn.put(b'tier', (tier or signing.Tiers.low).encode())
+        txn.put(b'algo', (algo or keeping.Algos.salty).encode())
+        if passcode_salt is not None:
+            txn.put(b'passcodeSalt', passcode_salt.hex().encode())
+    return seed
+
+
+def create_habery(name, base, passcode, *, temp=False, salt=None, tier=None, algo=None):
+    """Create a Locksmith vault. An empty passcode creates an unencrypted vault."""
+    if tier is not None and tier not in signing.Tiers:
+        raise ValueError(f"Unsupported security tier: {tier}.")
+    if algo is not None and algo not in (keeping.Algos.salty, keeping.Algos.randy):
+        raise ValueError(f"Unsupported key algorithm: {algo}.")
+    root = _signing_root(salt)
+    passcode_salt = secrets.token_bytes(16) if passcode else None
+    bran = _password_bran(passcode, passcode_salt) if passcode else None
+
+    with _opening_keeper(name, base, temp=temp) as ks:
+        if ks.gbls.get('aeid') is not None:
+            raise ValueError("Vault already exists.")
+        seed = _initialize_keeper(ks, root, bran, tier=tier, algo=algo, passcode_salt=passcode_salt)
+        return habbing.Habery(name=name, base=base, temp=temp, ks=ks, seed=seed, tier=tier)
+
+
+def vault_bran(name, base, passcode):
+    """Derive the bran for an existing vault. Plain vaults do not use a bran."""
+    ks = keeping.Keeper(name=name, base=base, temp=False, reopen=False)
+    if not ks.exists(name=name, base=base):
+        raise ValueError("Vault does not exist.")
+    with closing(ks):
+        ks.reopen()
+        aeid = ks.gbls.get('aeid')
+        salt = ks.gbls.get('passcodeSalt')
+    if aeid is None:
+        raise ValueError("Vault does not exist.")
+    if not aeid:
+        if salt is not None:
+            raise ValueError("Encrypted vault is missing its authentication identifier.")
+        return None
+    if salt is None:
+        raise ValueError("This keeper needs offline migration. See scripts/migrate_keystore.py --help.")
+    return _password_bran(passcode, bytes.fromhex(salt))
 
 
 def open_hby(name, base, bran, app, salt=None):
     """
-    Opens a Habery and creates a Vault with running QtTask.
+    Open a Habery and start its Vault controller and QtTask.
 
     Args:
         name (str): Name of the habery
         base (str): Base directory
-        bran (str): Passcode
+        bran (str): Derived Keripy passcode, or None for an unencrypted vault
         app (LocksmithApplication): Application instance
-        salt (str, optional): Salt for signing keys
+        salt (str, optional): Signing salt for a new habery
 
     Returns:
         tuple: (vault, qtask) - Vault instance and QtTask instance
@@ -107,79 +147,32 @@ def open_hby(name, base, bran, app, salt=None):
         kering.AuthError: If authentication fails
         ValueError: If habery opening fails
     """
-    # Handle salt configuration
-    if salt is None:
-        salt = signing.Salter(raw=b'0123456789abcdef').qb64
-    else:
-        # If salt is the default hex string from config, treat as raw bytes
-        if salt == "0123456789abcdef":
-            salt = signing.Salter(raw=b'0123456789abcdef').qb64
-        else:
-            try:
-                # check if it is already valid qb64
-                salt = signing.Salter(qb64=salt).qb64
-            except kering.UnexpectedCodeError:
-                # Fallback: try treating as raw bytes if qb64 fails
-                if isinstance(salt, str):
-                    salt = signing.Salter(raw=salt.encode("utf-8")).qb64
-                else:
-                    salt = signing.Salter(raw=salt).qb64
-
     try:
-        hby = habbing.Habery(name=name, bran=bran, free=True, cf=None, base=base, salt=salt)
+        with _opening_keeper(name, base) as ks:
+            aeid = ks.gbls.get('aeid')
+            tier = ks.gbls.get('tier')
+            if aeid is None:
+                if bran:
+                    raise ValueError("Create encrypted vaults with create_habery.")
+                _initialize_keeper(ks, _signing_root(salt), None)
+            elif not aeid:
+                if ks.gbls.get('passcodeSalt') is not None:
+                    raise ValueError("Encrypted vault is missing its authentication identifier.")
+                bran = None
+            hby = habbing.Habery(name=name, base=base, ks=ks, bran=bran, tier=tier, free=True)
     except kering.AuthError:
         logger.error(f'Passcode incorrect for {name}')
         raise
     except ValueError:
         logger.error(f'Open Habery failed on ValueError for {name}')
         raise
-    rgy = registraring.Regery(hby=hby, name=hby.name, base=base, temp=False)
+
+    try:
+        rgy = registraring.Regery(hby=hby, name=hby.name, base=base, temp=False)
+    except Exception:
+        hby.close()
+        raise
     return run_vault_controller(app=app, hby=hby, rgy=rgy)
-
-
-def keystore_exists(name, base):
-    """
-    Checks if the keystore exists.
-
-    Args:
-        name (str): Name of the keystore
-        base (str): Base directory
-
-    Returns:
-        bool: True if keystore exists, False otherwise
-    """
-    ks = keeping.Keeper(name=name, base=base, temp=False, reopen=True)
-    aeid = ks.gbls.get('aeid')
-    exists = aeid is not None
-    ks.close()
-    return exists
-
-
-def is_vault_encrypted(name, base):
-    """
-    Checks if the vault is encrypted (has a non-empty AEID).
-
-    Args:
-        name (str): Name of the keystore
-        base (str): Base directory
-
-    Returns:
-        bool: True if encrypted, False otherwise
-    """
-    ks = keeping.Keeper(name=name, base=base, temp=False, reopen=True)
-    aeid = ks.gbls.get('aeid')
-    
-    # Check if aeid is present and not empty
-    # In KERI, unencrypted vaults might have empty string or None for aeid
-    is_encrypted = False
-    if aeid:
-        if isinstance(aeid, bytes):
-            is_encrypted = len(aeid) > 0
-        else:
-            is_encrypted = len(str(aeid)) > 0
-            
-    ks.close()
-    return is_encrypted
 
 
 def load_potential_delegators(app, delegation_type='local'):
