@@ -55,6 +55,11 @@ def test_registry_ingest_persists_chain_and_rejects_rollback_and_conflict(wallet
     hab, registrar, registry, acdc = _issue(sender)
     _copy_kel(hab, receiver)
     initial = sender.rgy.store.cloneTel(registry.regk)
+    with pytest.raises(kering.ValidationError, match='issuer'):
+        registries.ingest(receiver, registry.regk, initial, copy_issuer='different issuer')
+    with pytest.raises(kering.MissingChainError, match='inclusion'):
+        registries.ingest(receiver, registry.regk, initial, copy_issuer=hab.pre)
+    assert receiver.rgy.store.head(registry.regk) is None
     result = registries.ingest(receiver, registry.regk, initial)
     assert result.sn == 1
     assert receiver.rgy.store.cloneTel(registry.regk) == initial
@@ -280,6 +285,23 @@ def test_registry_worker_rebuilds_requests_and_refreshes_revocation(wallets, ser
             _advance(runner, qapp)
         assert predicate()
     try:
+        # A sequential wallet saved the next request after an accepted prefix.
+        old = dict(primary=acdc.said, index=0, aids=['first', holder.pre], registries=['prior'],
+                   admit='authorized', requested=True, stopped=False, last_admit='receipt',
+                   request='apply', offer='offer', registry=registry.regk, agreement='agree', error='')
+        receiver.db.putVal(receiver.db.bulk.sdb, acdc.said.encode(), json.dumps(old).encode())
+        batch = receiver.db.bulk.get((acdc.said,))
+        assert batch.registries == {'first': 'prior'}
+        assert batch.pending[holder.pre].agreement == 'agree'
+        for stopped in (False, True):
+            batch.stopped = stopped
+            receiver.db.bulk.pin((acdc.said,), batch)
+            for _ in range(8):
+                _advance(runner, qapp)
+            assert not worker._active and not requests
+        batch.stopped = False
+        batch.registries[holder.pre] = batch.pending.pop(holder.pre).registry
+        receiver.db.bulk.pin((acdc.said,), batch)
         until(lambda: worker.ensure(registry.regk, holder))
         assert [path for method, path, _ in requests if method == 'POST'].count('/') == 1
         loaded = [data['changed'] for name, event, data, _ in checks

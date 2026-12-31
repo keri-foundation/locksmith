@@ -84,6 +84,51 @@ delegate. The wallet checks these links against its local evidence. Compare
 the Organizational Unit credential's issuer with the published State AID
 to establish trust in the root.
 
+Request additional Core SEDI credentials
+----------------------------------------
+
+When you add a primary Core SEDI, **Only this credential** is the default.
+To use bulk issuance, select four or eight additional copies. You can also
+choose **Additional copies…** on the primary in **Received Credentials**.
+
+Locksmith creates one identifier per copy. It sends the original issuer
+your primary credential, its linked evidence and a seven-day authorization.
+The issuer can link the new identifiers to your primary credential.
+Complete any witness authentication that the wallet requests.
+
+Select **Request copies later** to send only the authorization. After the
+issuer accepts, choose **Request copies** on the primary. Otherwise, Locksmith
+queues all requests as soon as the issuer accepts the authorization.
+Copies can arrive in any order.
+
+On the issuing wallet, review the authorization in **Activity** and choose
+**Accept and issue on request**. Each listed identifier must sign its own
+request and agree to the offer. Keep the issuing vault open while Locksmith
+anchors the batch and sends the copies.
+
+In **Received Credentials**, expand the original to see which copies are
+ready and which are pending. Each ready copy lists its contacts. Select
+**Show copy identifiers** in **Local Identifiers** to inspect the identifiers.
+
+In **Issued Credentials**, expand the original to see the copies you issued.
+To revoke one copy, open its menu and select **Revoke**. Check the copy
+number and recipient before you confirm.
+
+Choose **Offer** on the original and select a contact. Locksmith suggests
+the copy you used with that contact or an unused copy. Check **Identity**
+before you send. An offer reveals the identifier, so Locksmith counts queued
+offers as use. If no unused copy remains, choose an identity or request more
+copies. Reusing an identifier lets different contacts link your presentations.
+
+A copy stays pending until Locksmith verifies its registry anchor. You can close the
+vault and reopen it while you wait. If delivery fails, check **Activity**.
+If a request pauses, select **Resume copies** on the original credential.
+The other requests can still finish.
+If the issuer declines or the authorization expires, choose **Stop copies**
+before you start a new batch. This keeps verified copies and reserves the
+unused identifiers. It cancels queued requests but cannot recall messages
+already sent or revoke the authorization.
+
 Negotiate a disclosure
 ----------------------
 

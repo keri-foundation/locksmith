@@ -9,6 +9,7 @@ from keri.peer import exchanging
 from locksmith.core import credentialing, ipexing, registries
 from test_credentialing import _issue, _load_schema
 from test_ipex_policy import _introduce
+from test_registries import _anchor
 from test_keri_v2_compat import _deliver_ipex, ipex_vaults as ipex_vaults
 
 
@@ -792,3 +793,90 @@ def test_requested_registry_rejects_wrong_controller_and_substituted_credential(
             break
     assert next_request.done and not next_request.error, next_request.error
     assert app.hby.db.exns.get((next_request.said,)).sad['a']['preg'] != request.sad['a']['preg']
+
+
+def test_bulk_proofs_follow_each_child_registry(ipex_vaults):
+    """A shared master can revoke one copy without revoking its sibling."""
+    from keri import kering
+    from keri.acdc import acdcmap, auxing, ipexing as native
+
+    source, wallet, target = (ipex_vaults(name) for name in ('bulk-issuer', 'bulk-holder', 'bulk-verifier'))
+    issuer = source.hby.makeHab(name='issuer')
+    verifier = target.hby.makeHab(name='verifier')
+    registrar = Registrar(source.rgy)
+    master = registrar.makeRegistry('master', issuer.pre)
+    _anchor(issuer, master, source.rgy.store.event(master.regk))
+
+    def publish(events):
+        batch = registrar.stageBulk(master, events)
+        issuer.interact(data=[batch.seal])
+        registrar.finalizeBulk(batch)
+        _introduce(source, target)
+        target.rgy.ingestSitBatch(registrar.publishedBatches(master)[-1])
+        _introduce(source, wallet)
+
+    holders = [wallet.hby.makeHab(name=name) for name in ('a', 'b')]
+    children = [registrar.makeRegistry(hab.pre, issuer.pre) for hab in holders]
+    publish([source.rgy.store.event(child.regk) for child in children])
+    # An early publication must not start lookups for every child with the default AID.
+    worker = registries.RegistryEvidenceDoer(target.vault)
+    worker.observer_url = 'https://observer.example'
+    # After a restart, the TELs may be present before their proofs are restored.
+    proofs = target.rgy.sitProofs
+    target.rgy.sitProofs = {}
+    list(worker._discover(set()))
+    target.rgy.sitProofs = proofs
+    assert all(child.regk not in worker._requests for child in children)
+    _introduce(target, wallet)
+    presentations = []
+    for holder, child in zip(holders, children, strict=True):
+        credential = acdcmap(israid=issuer.pre, regid=child.regk, iseaid=holder.pre,
+                             attribute=dict(d='', role=holder.name))
+        grant, atc = native.grant(issuer, holder.pre, '', origin=credential, ax=[True])
+        _introduce(source, wallet)
+        _deliver_ipex(wallet.vault, grant.raw + atc)
+        opening, event = registrar.issue(child, credential)
+        publish([event])
+        history = source.rgy.store.cloneTel(child.regk)
+        if presentations:
+            sibling_proof = target.rgy.sitProofs[children[0].regk]
+            with pytest.raises(kering.ValidationError):
+                registries.ingest(wallet.vault, child.regk, history,
+                                  sit_proofs={**target.rgy.sitProofs, child.regk: sibling_proof})
+            assert not wallet.vault.db.inclusions.get((child.regk,))
+        registries.ingest(wallet.vault, child.regk, history, sit_proofs=target.rgy.sitProofs)
+        assert wallet.rgy.store.anchor(event.said) is None
+        wallet.vault.auxiliary.retryGrant(grant, blinders=[opening])
+        ipexing.admit(wallet.vault, holder, grant.said)
+        presentation, atc = ipexing.grant(wallet.vault, holder, credential.said, verifier.pre)
+        _introduce(wallet, target)
+        _deliver_ipex(target.vault, ipexing.prepare(wallet.vault, holder, presentation, atc))
+        presentations.append((credential, presentation))
+
+    (copy, presentation), (sibling, other) = presentations
+    wallet.close_vault()
+    wallet = ipex_vaults('bulk-holder')
+    holders = [wallet.hby.habByPre(hab.pre) for hab in holders]
+    assert credentialing.credential(wallet.vault, copy.said)['status']['et'] == 'issued'
+    assert credentialing.credential(wallet.vault, sibling.said)['status']['et'] == 'issued'
+    proof, event = registrar.issue(children[0], copy, state='revoked')
+    publish([event])
+    registries.ingest(wallet.vault, copy.regid, source.rgy.store.cloneTel(copy.regid),
+                      sit_proofs={event.said: target.rgy.sitProofs[event.said]})
+    ipexing.admit(target.vault, verifier, other.said)
+    assert target.vault.db.accepted.get((sibling.said,)).grant == other.said
+
+    with pytest.raises(kering.ValidationError):
+        credentialing.update_opening(wallet.vault, sibling.said, proof)
+    credentialing.update_opening(wallet.vault, copy.said, proof)
+    assert credentialing.credential(wallet.vault, copy.said)['status']['et'] == 'revoked'
+    with pytest.raises(kering.ValidationError, match='verified issued state'):
+        ipexing.grant(wallet.vault, holders[0], copy.said, verifier.pre)
+    events = {copy.regid: [event]}
+    query, atc = auxing.unblindQuery(verifier, presentation, events)
+    _deliver_ipex(wallet.vault, query.raw + atc)
+    request, nests = wallet.vault.auxiliary.requests[(presentation.said, '/ipex/unblind')]
+    reply, atc = auxing.unblindReply(holders[0], presentation, request, events, [proof], requestNests=nests)
+    _deliver_ipex(target.vault, reply.raw + atc)
+    with pytest.raises(kering.ValidationError, match='revoked'):
+        ipexing.admit(target.vault, verifier, presentation.said)

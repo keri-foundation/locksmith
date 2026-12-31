@@ -13,16 +13,20 @@ from PySide6.QtWidgets import (
 from keri import help, kering
 from keri.peer import exchanging
 
-from locksmith.core import credentialing, ipexing
+from locksmith.core import credentialing, ipexing, sedi
+from locksmith.ui.toolkit.widgets.fields import FloatingLabelComboBox
 from locksmith.ui import colors
 from locksmith.ui.toolkit.widgets import (
     LocksmithDialog,
     LocksmithButton,
     LocksmithInvertedButton
 )
-from locksmith.ui.vault.credentials.presentation import credential_details, credential_name, identifier_name, date_label, show_delegations
+from locksmith.ui.vault.credentials.disclosure import RegistryCheckWait
+from locksmith.ui.vault.credentials.presentation import (
+    copy_notice, credential_details, credential_name, identifier_name, date_label, show_delegations,
+)
 from locksmith.ui.toolkit.widgets.collapsible import CollapsibleSection
-from locksmith.ui.toolkit.widgets.buttons import LocksmithCopyButton
+from locksmith.ui.toolkit.widgets.buttons import LocksmithCheckbox, LocksmithCopyButton
 
 if TYPE_CHECKING:
     from locksmith.core.apping import LocksmithApplication
@@ -89,13 +93,17 @@ class AcceptGrantDialog(LocksmithDialog):
         self.fit_content(560)
         for section in (self.credential_details, self.verification):
             self.register_collapsible_section(section)
-        self.credential_details.toggle_button.setChecked(True)
+        if not (self.bulk_count or self.issue_copies):
+            self.credential_details.toggle_button.setChecked(True)
         self.content.layout().invalidate()
         self.content.layout().activate()
         self.fit_content(560)
 
         # Connect signals
         self.cancel_button.clicked.connect(self.close)
+        self.send_button = self.admit_button
+        self.registry_wait = RegistryCheckWait(self, self.content, self._on_admit, self.show_error,
+                                               decline=self.decline_button)
         self.admit_button.clicked.connect(self._on_admit)
         self.finished.connect(self._disconnect)
 
@@ -175,6 +183,12 @@ class AcceptGrantDialog(LocksmithDialog):
         layout.setContentsMargins(0, 12, 0, 0)
         layout.setSpacing(16)
 
+        self.issue_copies = not self.save and self.schema_said == sedi.BULK_AUTH
+        can_copy = (not self.save and sedi.is_core(self.acdc_ked) and self.acdc_ked.get('rd')
+                    and self.subject == self.recipient and self.issuer == self.sender
+                    and self.issuer not in self.vault.hby.prefixes and isinstance(self.acdc_ked.get('a'), dict)
+                    and self.acdc_ked['a'].get('primary') is True
+                    and not self.vault.db.accepted.get((self.credential_said,)))
         title = QLabel(credential_name(self.schema))
         title.setTextFormat(Qt.TextFormat.PlainText)
         title.setWordWrap(True)
@@ -184,19 +198,23 @@ class AcceptGrantDialog(LocksmithDialog):
         participants = f'From {sender}'
         if self.sender != self.issuer:
             participants += f' · Issued by {identifier_name(self.vault, self.issuer)}'
-        subject = identifier_name(self.vault, self.subject)
-        participants += f'\nCredential subject: {subject}\nReceived by {identifier_name(self.vault, self.recipient)}'
+        if can_copy or self.issue_copies:
+            participants += f' · To {identifier_name(self.vault, self.recipient)}'
+        else:
+            subject = identifier_name(self.vault, self.subject)
+            participants += f'\nCredential subject: {subject}\nReceived by {identifier_name(self.vault, self.recipient)}'
         names = QLabel(participants)
         names.setTextFormat(Qt.TextFormat.PlainText)
         names.setWordWrap(True)
         names.setStyleSheet(f'color: {colors.TEXT_SECONDARY};')
         layout.addWidget(names)
-        notice = QLabel('Review the values below before adding this credential.\n' + (
-                        'Adding it exports a receipt for your records.' if self.save else
-                        f'Adding it confirms receipt to {sender}.'))
-        notice.setTextFormat(Qt.TextFormat.PlainText)
-        notice.setWordWrap(True)
-        layout.addWidget(notice)
+        if not (can_copy or self.issue_copies):
+            notice = QLabel('Review the values below before adding this credential.\n' + (
+                            'Adding it exports a receipt for your records.' if self.save else
+                            f'Adding it confirms receipt to {sender}.'))
+            notice.setTextFormat(Qt.TextFormat.PlainText)
+            notice.setWordWrap(True)
+            layout.addWidget(notice)
         hab = self.vault.hby.habByPre(self.recipient)
         self._anchor_error = ipexing.anchor_error(hab) if self.requires_anchor else None
         self.anchor_notice = QLabel(self._anchor_error or (
@@ -212,9 +230,46 @@ class AcceptGrantDialog(LocksmithDialog):
             warning.setStyleSheet(f'color: {colors.WARNING_TEXT};')
             layout.addWidget(warning)
 
-        show_delegations(layout, self.vault, self.credential_said, self.nests)
+        self.bulk_count = None
+        if self.issue_copies:
+            attrs = self.acdc_ked.get('a')
+            aids = attrs.get('aids') if isinstance(attrs, dict) else None
+            count = len(aids) if isinstance(aids, list) else 0
+            note = QLabel(f'Issue up to {count} copies on signed request. Each issuance adds a permanent '
+                          'record to your key event log.')
+            note.setWordWrap(True)
+            layout.addWidget(note)
+        if can_copy:
+            self.bulk_count = FloatingLabelComboBox('Additional copies')
+            self.bulk_count.addItem('Only this credential', userData=0)
+            for count in (4, 8):
+                self.bulk_count.addItem(f'{count} copies', userData=count)
+            self.bulk_count.setCurrentIndex(0)
+            layout.addWidget(self.bulk_count)
+            note = copy_notice()
+            self.bulk_later = LocksmithCheckbox('Request copies later')
+            for widget in (note, self.bulk_later):
+                widget.hide()
+                layout.addWidget(widget)
+
+            def show_options():
+                count = self.bulk_count.currentData()
+                note.setVisible(bool(count))
+                self.bulk_later.setVisible(bool(count))
+                if not count:
+                    self.bulk_later.setChecked(False)
+                verb = 'authorize' if self.bulk_later.isChecked() else 'request'
+                self._admit_label = f'Add and {verb} {count} copies' if count else 'Add credential'
+                self.admit_button.setText(self._admit_label)
+                self.fit_content(560)
+
+            self.bulk_count.currentIndexChanged.connect(show_options)
+            self.bulk_later.toggled.connect(show_options)
+
         self.credential_details = CollapsibleSection(title='Review credential data and terms')
         attributes = QVBoxLayout()
+        show_delegations(attributes if can_copy or self.issue_copies else layout,
+                         self.vault, self.credential_said, self.nests)
         self._create_credential_fields_section(attributes)
         self.credential_details.set_content_layout(attributes)
         layout.addWidget(self.credential_details)
@@ -237,7 +292,9 @@ class AcceptGrantDialog(LocksmithDialog):
         self.decline_button.clicked.connect(self._on_decline)
         self.button_row.addWidget(self.decline_button)
         self.button_row.addStretch()
-        self.admit_button = LocksmithButton('Add and export receipt' if self.save else 'Add credential')
+        self._admit_label = ('Accept and issue on request' if self.issue_copies else
+                             'Add and export receipt' if self.save else 'Add credential')
+        self.admit_button = LocksmithButton(self._admit_label)
         self.admit_button.setEnabled(not self._anchor_error)
         self.button_row.addWidget(self.admit_button)
 
@@ -334,8 +391,12 @@ class AcceptGrantDialog(LocksmithDialog):
                 ipexing.retry(self.vault, self._pending_said)
             else:
                 hab = self.vault.hby.habByPre(self.recipient)
-                serder, _ = ipexing.admit(self.vault, hab, self.grant_said, send=True)
+                serder, _ = ipexing.admit(self.vault, hab, self.grant_said, send=True,
+                                          issue_copies=self.issue_copies)
                 self._pending_said = serder.said
+                if self.bulk_count:
+                    self.bulk_count.setEnabled(False)
+                    self.bulk_later.setEnabled(False)
                 if self.vault.db.receipts.get((hab.pre, self.grant_said)).status == 'accepted':
                     self.vault.signals.emit_doer_event("Ipex", "accepted", {'said': serder.said})
                 self.vault.signals.doer_event.connect(self._on_doer_event)
@@ -353,6 +414,9 @@ class AcceptGrantDialog(LocksmithDialog):
             elif record.status == 'blocked':
                 self._on_doer_event('Ipex', 'send_failed',
                                     {'said': self._pending_said, 'error': record.error})
+        except credentialing.RegistryCheckPending as check:
+            self._reset_button()
+            self.registry_wait.wait(check)
         except Exception as error:
             logger.exception("Failed to submit credential acknowledgment")
             self.show_error(f"Failed to submit acknowledgment: {error}")
@@ -397,6 +461,14 @@ class AcceptGrantDialog(LocksmithDialog):
             return
         if event_type == "transport_submitted":
             self._disconnect()
+            if self.bulk_count and self.bulk_count.currentData():
+                from locksmith.ui.vault.credentials.issued.issue import IssueCredentialDialog
+                dialog = IssueCredentialDialog(self.app, self.parent_widget, primary=self.credential_said,
+                                               count=self.bulk_count.currentData(), later=self.bulk_later.isChecked())
+                self.accept()
+                dialog.open()
+                dialog._on_issue()
+                return
             self.delivery_notice.setText("Acknowledgment submitted. This does not confirm the grantor's receipt.")
             self.admit_button.setEnabled(False)
             self.show_success("Credential accepted. Acknowledgment submitted for delivery.")
@@ -461,4 +533,4 @@ class AcceptGrantDialog(LocksmithDialog):
         self.admit_button.setText("Export receipt" if self.save and receipt and receipt.status == 'accepted' else
                                  "Retry acceptance" if self.save and self._pending_said else
                                  "Retry sending" if self._pending_said else
-                                 "Add and export receipt" if self.save else "Add credential")
+                                 self._admit_label)

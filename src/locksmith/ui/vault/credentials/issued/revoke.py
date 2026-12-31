@@ -3,13 +3,15 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QLabel
 from keri.core import SerderACDC
 
+from locksmith.core import sedi
 from locksmith.core.credentialing import RevokeCredentialDoer
+from locksmith.ui.vault.credentials.presentation import identifier_name
 from locksmith.ui.toolkit.widgets import LocksmithDialog, LocksmithButton, LocksmithInvertedButton
 from locksmith.ui.vault.shared.witness_auth_mixin import WitnessAuthenticationPanel
 
 
 class RevokeCredentialDialog(LocksmithDialog):
-    def __init__(self, app, credential_said, credential_schema, parent=None):
+    def __init__(self, app, credential_said, credential_schema, parent=None, *, copy_label=None):
         self.app, self.vault = app, app.vault
         self.credential_said = credential_said
         self._revocation_id = None
@@ -23,6 +25,13 @@ class RevokeCredentialDialog(LocksmithDialog):
         layout.addWidget(notice)
         record = self.vault.db.issued.get((credential_said,))
         acdc = SerderACDC(raw=record.raw.encode()) if record else None
+        if acdc and sedi.is_copy(acdc.sad):
+            recipient = identifier_name(self.vault, acdc.iseaid)
+            if copy_label:
+                notice.setText(f'Permanently revoke {copy_label}?\n\nCopy identifier: {recipient}')
+            else:
+                notice.setText(f'Permanently revoke this {credential_schema} copy for {recipient}?')
+            notice.setToolTip(acdc.iseaid)
         hab = self.vault.hby.habByPre(acdc.israid) if acdc else None
         self.auth_panel = None
         if hab and hab.kever.wits:
@@ -35,6 +44,8 @@ class RevokeCredentialDialog(LocksmithDialog):
         buttons.addWidget(self.cancel_button)
         buttons.addWidget(self.revoke_button)
         super().__init__(parent=parent, title='Revoke credential', content=content, buttons=buttons)
+        if acdc and sedi.is_copy(acdc.sad):
+            self.fit_content(440)
         self.cancel_button.clicked.connect(self.reject)
         self.revoke_button.clicked.connect(self._revoke)
         self.vault.signals.doer_event.connect(self._on_event)

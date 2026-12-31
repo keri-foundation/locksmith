@@ -25,6 +25,7 @@ from locksmith.ui.toolkit.widgets import (
 from locksmith.ui.toolkit.widgets.buttons import LocksmithRadioButton, LocksmithIconButton
 from locksmith.ui.toolkit.widgets.fields import FloatingLabelComboBox, FloatingLabelLineEdit
 from locksmith.ui.vault.shared.witness_auth_mixin import WitnessAuthenticationPanel
+from locksmith.ui.vault.credentials.disclosure import RegistryCheckWait
 from locksmith.ui.vault.credentials.presentation import credential_details, identifier_name
 from locksmith.ui.toolkit.widgets.collapsible import CollapsibleSection
 
@@ -86,9 +87,21 @@ class GrantCredentialDialog(LocksmithDialog):
         issuer.setStyleSheet(f'color: {colors.TEXT_SECONDARY};')
         layout.addWidget(issuer)
         self.recipient_dropdown = FloatingLabelComboBox(label_text='To')
-        self._populate_recipients()
+        self.batch = self.vault.db.bulk.get((credential_said,))
+        if self.batch:
+            recipient = credentialing.credential(self.vault, credential_said)['recipient']
+            self.recipient_dropdown.addItem(identifier_name(self.vault, recipient), userData=recipient)
+            self.recipient_dropdown.setEnabled(False)
+        else:
+            self._populate_recipients()
         layout.addWidget(self.recipient_dropdown)
         self.sharing_notice = QLabel('This shares the whole credential with the recipient.')
+        if self.batch:
+            count = len(self.batch.aids)
+            title.hide()
+            issuer.hide()
+            self.sharing_notice.setText(f'{count} copies · Request after approval' if self.batch.requested
+                                        else f'{count} copies · Request later')
         self.sharing_notice.setWordWrap(True)
         layout.addWidget(self.sharing_notice)
 
@@ -99,7 +112,7 @@ class GrantCredentialDialog(LocksmithDialog):
             _, _, _, nodes = ipexing._credential_evidence(self.vault, credential_said)
             for node in nodes.values():
                 review_layout.addWidget(credential_details(self.vault, node))
-            if len(nodes) > 1:
+            if len(nodes) > 1 and not self.batch:
                 count = len(nodes) - 1
                 linked_notice = QLabel(f'This also shares the disclosed data and terms of {count} linked '
                                        f'{"credential" if count == 1 else "credentials"}.')
@@ -131,6 +144,8 @@ class GrantCredentialDialog(LocksmithDialog):
         file_row.addWidget(self.browse_button)
         options_layout.addLayout(file_row)
         self.options.set_content_layout(options_layout)
+        if self.batch:
+            self.options.hide()  # A bulk authorization needs a live key exchange.
         layout.addWidget(self.options)
         self.delivery_notice = QLabel('Delivery retries automatically. Follow progress in Activity.')
         self.delivery_notice.setWordWrap(True)
@@ -145,13 +160,15 @@ class GrantCredentialDialog(LocksmithDialog):
         button_row.addStretch()
         self.action_button = LocksmithButton('Send credential')
         button_row.addWidget(self.action_button)
-        super().__init__(parent=parent, title='Send credential',
+        super().__init__(parent=parent, title='Authorize copies' if self.batch else 'Send credential',
                          title_icon=':/assets/material-icons/share.svg',
                          content=content_widget, buttons=button_row, show_overlay=False,
                          show_title_divider=False)
         self.fit_content(560)
         self.register_collapsible_section(review)
         self.register_collapsible_section(self.options)
+        self.send_button = self.action_button
+        self.registry_wait = RegistryCheckWait(self, content_widget, self._on_grant, self._messaging_error)
         if disclosure_error:
             self.show_error(disclosure_error)
             self.action_button.setEnabled(False)
@@ -313,6 +330,12 @@ class GrantCredentialDialog(LocksmithDialog):
             if self.send_radio.isChecked() and prepare_messaging(
                     self, self.app, hab, self._on_grant, self._messaging_error):
                 return
+            if self.batch:
+                for aid in self.batch.aids:
+                    if prepare_messaging(self, self.app, self.vault.hby.habByPre(aid),
+                                         self._on_grant, self._messaging_error):
+                        return
+                ipexing._require_route(self.vault, hab, self.recipient_dropdown.currentData())
             if self._draft is not None and self._draft_est != hab.kever.lastEst.d:
                 self._draft = None
                 for panel in self._auth_panels or []:
@@ -320,7 +343,7 @@ class GrantCredentialDialog(LocksmithDialog):
                     panel.deleteLater()
                 self._auth_panels = None
                 for field in (self.recipient_dropdown, self.send_radio, self.save_radio):
-                    field.setEnabled(True)
+                    field.setEnabled(field is not self.recipient_dropdown or not self.batch)
                 raise ValueError('Identifier key state changed. Review the Grant and witness authentication again.')
             if self._draft is None:
                 serder, attachment = ipexing.grant(self.vault, hab, self.credential_said,
@@ -332,6 +355,8 @@ class GrantCredentialDialog(LocksmithDialog):
             else:
                 stream = ipexing.prepare(self.vault, hab, serder, attachment)
                 self._save_grant(stream)
+        except credentialing.RegistryCheckPending as error:
+            self.registry_wait.wait(error)
         except Exception as error:
             logger.exception("Failed to create credential grant")
             self.show_error(f"Failed to create grant: {error}")
@@ -406,7 +431,7 @@ class GrantCredentialDialog(LocksmithDialog):
         if doer_name != "Ipex" or data.get('said') != self._pending_said:
             return
         if event_type == 'preparing':
-            self.action_button.setText('Preparing presentation…')
+            self.action_button.setText('Preparing authorization…' if self.batch else 'Preparing presentation…')
             return
         if event_type == 'preparation_failed':
             self._disconnect()
@@ -418,9 +443,14 @@ class GrantCredentialDialog(LocksmithDialog):
             return
         if event_type == "transport_submitted":
             self._disconnect()
-            self.delivery_notice.setText("Submitted for delivery. Peer acceptance is separate.")
+            if self.batch:
+                self.delivery_notice.hide()
+                self.action_button.hide()
+            else:
+                self.delivery_notice.setText("Submitted for delivery. Peer acceptance is separate.")
             self.action_button.setEnabled(False)
-            self.show_success("Grant submitted for delivery")
+            self.show_success("Authorization sent. Track copies in Received Credentials."
+                              if self.batch else "Grant submitted for delivery")
             QTimer.singleShot(2000, self.accept)
         else:
             self.show_error(f"Failed to send: {data.get('error', 'Unknown error')}")

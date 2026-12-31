@@ -8,25 +8,40 @@ from typing import Dict, Any, TYPE_CHECKING
 
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QPalette, QColor
-from PySide6.QtWidgets import QVBoxLayout, QSizePolicy
-from keri import help
+from PySide6.QtWidgets import QVBoxLayout, QSizePolicy, QMessageBox
+from keri import help, kering
 
 from locksmith.ui import colors
-from locksmith.core import credentialing
-from locksmith.ui.vault.credentials.presentation import credential_name, identifier_name, date_label, status_label
-from locksmith.ui.toolkit.tables import PaginatedTableWidget
+from locksmith.core import credentialing, ipexing, sedi
+from locksmith.ui.vault.credentials.presentation import (
+    copy_usage, credential_name, identifier_name, date_label, status_label,
+)
 from locksmith.ui.toolkit.tables.components import SkewersMenuButton
 from locksmith.ui.toolkit.widgets.fields import FloatingLabelComboBox
-from locksmith.ui.vault.credentials.inventory import CredentialInventoryPage
+from locksmith.ui.vault.credentials.inventory import CredentialInventoryPage, CredentialTable
 from locksmith.ui.toolkit.widgets import LocksmithButton
 from locksmith.ui.vault.credentials.received.accept import AcceptCredentialDialog
 from locksmith.ui.vault.credentials.received.delete import DeleteReceivedCredentialDialog
+from locksmith.ui.vault.credentials.issued.issue import IssueCredentialDialog
 from locksmith.ui.vault.credentials.issued.view import ViewIssuedCredentialDialog
 
 if TYPE_CHECKING:
     from locksmith.ui.vault.page import VaultPage
 
 logger = help.ogler.getLogger(__name__)
+
+
+def _pending_copies(batch, issuer):
+    """Show outstanding requests in authorization order without creating credential actions."""
+    for number, aid in enumerate(batch.aids, batch.index + 1):
+        if item := batch.pending.get(aid):
+            yield batch.primary, number, {
+                'Credential': f'    Copy {number}',
+                'From': issuer,
+                'Status': 'Paused' if item.error else 'Pending',
+                'Status_tooltip': item.error,
+                '_actions': [],
+            }
 
 
 class ReceivedCredentialsListPage(CredentialInventoryPage):
@@ -39,6 +54,10 @@ class ReceivedCredentialsListPage(CredentialInventoryPage):
 
     inventory_events = {
         ('Ipex', 'accepted'),
+        ('Ipex', 'bulk_authorized'),
+        ('Ipex', 'queued'),
+        ('Ipex', 'bulk_changed'),
+        ('IssueCredentialDoer', 'credential_issued'),
         ('ReceiveCredentialDoer', 'credential_received'),
         ('DeleteReceivedCredential', 'credential_deleted'),
     }
@@ -68,20 +87,23 @@ class ReceivedCredentialsListPage(CredentialInventoryPage):
 
         # Create table widget
         self.icon_path = ":/assets/material-icons/in-badge.svg"
-        self.table = PaginatedTableWidget(
+        self.table = CredentialTable(
             columns=["Credential", "From", "Status", "Accepted", "Actions"],
-            column_widths={"Credential": 220, "Status": 120, "Accepted": 165, "Actions": 50},
+            column_widths={"Credential": 220, "Status": 195, "Accepted": 165, "Actions": 50},
             title="Received Credentials",
             icon_path=self.icon_path,
             items_per_page=10,
             show_search=True,
             show_add_button=False,
             separate_toolbar=True,
-            row_actions=["View", "Offer", "View exchange history", "Delete"],
+            row_actions=["View", "Offer", "Additional copies…",
+                         "Stop copies", "View exchange history", "Delete"],
             row_actions_callback=lambda row: (row['_actions'], self.table.row_action_icons),
             row_action_icons={
                 "View": ":/assets/material-icons/view.svg",
                 "Offer": ":/assets/material-icons/share.svg",
+                "Additional copies…": ":/assets/material-icons/share.svg",
+                "Stop copies": ":/assets/material-icons/close.svg",
                 "View exchange history": ":/assets/material-icons/swap_horiz.svg",
                 "Delete": ":/assets/material-icons/delete.svg"
             }
@@ -146,9 +168,15 @@ class ReceivedCredentialsListPage(CredentialInventoryPage):
         This method is called after a vault is opened and hby is available.
         """
         try:
-            received_credentials_data = []
+            rows = {}
+            children = []
             creds = credentialing.credentials(self.app.vault, received=True)
 
+            groups = sedi.copy_groups(self.app.vault, creds) if self.inventory.currentData() else {}
+            batches = {}
+            for (said,), batch in self.app.vault.db.bulk.getTopItemIter():
+                if batch.primary not in batches or batch.index > batches[batch.primary][1].index:
+                    batches[batch.primary] = (said, batch)
             for credential in creds:
                 if credential['held'] != self.inventory.currentData():
                     continue
@@ -158,21 +186,56 @@ class ReceivedCredentialsListPage(CredentialInventoryPage):
 
                 recipient_name = identifier_name(self.app.vault, credential['sender'])
                 status_text = status_label(status)
+                actions = ['View']
+                inline = None
+                if status.get('et') in ('issued', 'authenticated'):
+                    actions.append('Offer')
+                authorization, batch = batches.get(sad['d'], (None, None))
+                if sedi.primary_holder(self.app.vault, credential):
+                    copies = groups.get(sad['d'], ())
+                    ready = sum(copy.active for copy in copies)
+                    if not batch or not batch.active:
+                        actions.append('Additional copies…')
+                        if batch:
+                            status_text = f'{ready} {"copy" if ready == 1 else "copies"} available'
+                            if batch.stopped and not ready:
+                                status_text = 'Stopped'
+                    else:
+                        actions.append('Stop copies')
+                        if not batch.admit:
+                            status_text = 'Awaiting approval'
+                        elif not batch.requested:
+                            status_text = 'Authorized'
+                            inline = 'Request copies'
+                        else:
+                            status_text = f'{ready} of {len(copies) + len(batch.pending)} ready'
+                            if batch.error:
+                                inline = 'Resume copies'
+                            children.extend(_pending_copies(batch, recipient_name))
                 cred_dict = {
                     "Credential": credential_name(schemer),
+                    "Status_tooltip": batch.error if batch and batch.active and batch.error else status_text,
+                    "_authorization": authorization,
+                    "_inline": inline,
                     "From": recipient_name,
                     "Status": status_text,
                     "Accepted": date_label(credential['accepted_at']),
                     "SAID": sad['d'],
-                    "_actions": (["View", "Offer", "View exchange history", "Delete"]
-                                 if status.get('et') in ('issued', 'authenticated')
-                                 else ["View", "View exchange history", "Delete"]),
+                    "_actions": actions + ["View exchange history", "Delete"],
                 }
-                received_credentials_data.append(cred_dict)
+                rows[sad['d']] = cred_dict
+
+            for primary, copies in groups.items():
+                for copy in copies:
+                    child = rows[copy.said]
+                    usage = copy_usage(self.app.vault, copy)
+                    child['Credential'] = f'    Copy {copy.number} · {usage}'
+                    child['Credential_tooltip'] = f'{usage}\n{copy.aid}'
+                    children.append((primary, copy.number, child))
 
             self._watch_signers(creds)
-            self.table.set_static_data(received_credentials_data, reset_page=reset_page)
-            logger.info(f"Loaded {len(received_credentials_data)} received credentials")
+            self.table.set_credentials(rows, children, reset_page=reset_page)
+            logger.info(f"Loaded {len(rows)} received credentials")
         except Exception as e:
             logger.exception(f"Error loading received credentials data: {e}")
             self.table.set_static_data([])
@@ -189,6 +252,8 @@ class ReceivedCredentialsListPage(CredentialInventoryPage):
 
     def _on_row_action(self, row_data: Dict[str, Any], action: str):
         """Handle row action from skewer menu."""
+        if 'SAID' not in row_data:  # A pending copy has no credential to open.
+            return
         credential_schema = row_data.get('Credential', 'Unknown')
         credential_issuer = row_data.get('Issuer', 'Unknown')
         credential_said = row_data.get('SAID', '')
@@ -196,6 +261,37 @@ class ReceivedCredentialsListPage(CredentialInventoryPage):
 
         if action == "View exchange history":
             self.parent.show_credential_activity(credential_said, received=True)
+        elif action == "Stop copies":
+            vault = self._current_vault()
+            if vault is None:
+                return
+            confirm = QMessageBox(QMessageBox.Icon.Question, 'Stop requesting copies?',
+                                  'Keep verified copies and retire the unused identifiers. '
+                                  'This cannot recall sent messages or revoke the authorization.',
+                                  QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel, self)
+            confirm.button(QMessageBox.StandardButton.Yes).setText('Stop copies')
+            confirm.setDefaultButton(QMessageBox.StandardButton.Cancel)
+            confirm.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+
+            def finish(result):
+                if result == QMessageBox.StandardButton.Yes and self._current_vault() is vault:
+                    ipexing.stop_copies(vault, row_data['_authorization'])
+
+            confirm.finished.connect(finish)
+            confirm.open()
+        elif action in ("Additional copies…", "Request copies", "Resume copies"):
+            vault = self._current_vault()
+            if vault is None:
+                return
+            try:
+                if action != 'Additional copies…':
+                    ipexing.request_copies(vault, row_data['_authorization'])
+                    return
+                dialog = IssueCredentialDialog(self.app, self.parent, primary=credential_said)
+            except (kering.KeriError, ValueError):
+                self._refresh_rows()
+                return
+            dialog.open()
         elif action == "Offer":
             self.parent.start_credential_exchange('Offer', credential_said=credential_said, received=True)
         elif action == "View":

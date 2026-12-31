@@ -17,7 +17,7 @@ from keri.acdc import evaluating
 from keri.core import SerderACDC, coring, scheming
 
 from locksmith.ui import colors
-from locksmith.core import credentialing, ipexing
+from locksmith.core import credentialing, ipexing, sedi
 from locksmith.core.credentialing import IssueCredentialDoer
 from locksmith.core.habbing import list_eligible_local_identifiers
 from locksmith.ui.toolkit.widgets import (
@@ -26,17 +26,18 @@ from locksmith.ui.toolkit.widgets import (
     LocksmithInvertedButton,
     LocksmithTextListWidget
 )
-from locksmith.ui.toolkit.widgets.buttons import LocksmithRadioButton
+from locksmith.ui.toolkit.widgets.buttons import LocksmithCheckbox, LocksmithRadioButton
 from locksmith.ui.toolkit.widgets.fields import FloatingLabelComboBox, FloatingLabelLineEdit
 from locksmith.ui.vault.credentials.issued.grant import GrantCredentialDialog
-from locksmith.ui.vault.credentials.presentation import attribute_label, attribute_view, credential_details, credential_name, identifier_name
+from locksmith.ui.vault.credentials.presentation import (
+    attribute_label, attribute_view, copy_notice, credential_details, credential_name, identifier_name,
+)
 from locksmith.ui.vault.shared.witness_auth_mixin import (
     WitnessAuthenticationPanel,
     witness_auth_dialog_height
 )
 
 logger = help.ogler.getLogger(__name__)
-SEDI_CORE_SCHEMA = 'EN0JtdzBmFuTUzyJG9CXZhtdu-bW0V6L95bsVBzi-cY-'
 # Keripy recognizes NOT but does not evaluate it, so an edge that carries it never verifies.
 LEAF_OPERATORS = tuple(op for op in evaluating.UnaryEdgeOps if op != 'NOT')
 
@@ -45,7 +46,8 @@ class IssueCredentialDialog(LocksmithDialog):
     """Dialog for issuing a credential."""
     credential_created = Signal(str)
 
-    def __init__(self, app, parent=None, *, request_said=None, nonce=None, resume=None):
+    def __init__(self, app, parent=None, *, request_said=None, nonce=None, resume=None,
+                 primary=None, count=None, later=False):
         """
         Initialize the IssueCredentialDialog.
 
@@ -56,6 +58,7 @@ class IssueCredentialDialog(LocksmithDialog):
         self.app = app
         self.vault = app.vault
         self.schema_checker = scheming.JSONSchema(resolver=scheming.CacheResolver(self.vault.hby.db))
+        self.primary = primary
         self.resume = resume
         self._saved_issuer = None
         self.request_said = request_said
@@ -81,7 +84,8 @@ class IssueCredentialDialog(LocksmithDialog):
         # Store reference to content layout for dynamic field insertion
         self.content_layout = layout
 
-        layout.addSpacing(20)
+        if not primary:
+            layout.addSpacing(20)
 
         self.schema_dropdown = FloatingLabelComboBox("Credential type *")
         self.schema_dropdown.setFixedWidth(340)
@@ -99,7 +103,8 @@ class IssueCredentialDialog(LocksmithDialog):
         self.authentication_dropdown.currentIndexChanged.connect(self._update_authentication_help)
         self._update_authentication_help()
 
-        layout.addSpacing(15)
+        if not primary:
+            layout.addSpacing(15)
 
         # Recipient type radio buttons
         recipient_label = QLabel("Recipient Type")
@@ -118,7 +123,8 @@ class IssueCredentialDialog(LocksmithDialog):
         radio_layout.addStretch()
         layout.addLayout(radio_layout)
 
-        layout.addSpacing(15)
+        if not primary:
+            layout.addSpacing(15)
 
         # Recipient identifier dropdown
         recipient_id_label = QLabel("Recipient Identifier")
@@ -130,7 +136,8 @@ class IssueCredentialDialog(LocksmithDialog):
         self._populate_recipient_dropdown()
         layout.addWidget(self.recipient_dropdown)
 
-        layout.addStretch()
+        if not primary:
+            layout.addStretch()
         control_widget = QWidget()
         control_widget.setStyleSheet(f"background-color: {colors.BACKGROUND_CONTENT};")
         self.control_layout = QVBoxLayout(control_widget)
@@ -156,7 +163,7 @@ class IssueCredentialDialog(LocksmithDialog):
         icon_label.setFixedSize(32, 32)
         title_content.addWidget(icon_label)
 
-        title_label = QLabel("  Issue Credential")
+        title_label = QLabel("  Additional copies" if primary else "  Issue Credential")
         title_label.setStyleSheet("font-size: 16px;")
         title_content.addWidget(title_label)
         title_content_widget.setLayout(title_content)
@@ -215,10 +222,18 @@ class IssueCredentialDialog(LocksmithDialog):
             acdc = SerderACDC(raw=pending.raw.encode())
             self._saved_issuer = acdc.israid
             schema, recipient = acdc.schema, pending.recipient
+            if schema == sedi.BULK_AUTH:
+                self.primary = acdc.sad['e']['primary']['n']
+        elif primary:
+            core = credentialing.primary_core(self.vault, primary)
+            self._saved_issuer = core['a']['i']
+            schema, recipient = sedi.BULK_AUTH, core['i']
         elif request_said:
             request = self.vault.hby.db.exns.get((request_said,))
             schema, recipient = ipexing.request_schema(request), request.pre
-        if pending or request_said:
+        if self.primary:
+            self.schema_dropdown.addItem("SEDI Bulk Issuance Authorization", userData=sedi.BULK_AUTH)
+        if pending or request_said or self.primary:
             self.schema_dropdown.setCurrentIndex(self.schema_dropdown.combo_box.findData(schema))
             self.schema_dropdown.setEnabled(False)
             self.local_radio.setChecked(recipient in self.vault.hby.prefixes)
@@ -236,6 +251,26 @@ class IssueCredentialDialog(LocksmithDialog):
             self.authentication_dropdown.setCurrentIndex(self.authentication_dropdown.combo_box.findData(mode))
             self.authentication_dropdown.setEnabled(False)
             self.issue_button.setText('Resume issuance')
+        elif primary:
+            for widget in (self.schema_dropdown, self.authentication_dropdown, self.authentication_help,
+                           recipient_label, self.recipient_dropdown, recipient_id_label, self.local_radio, self.remote_radio):
+                widget.hide()
+            source = QLabel(f'SEDI Core · {identifier_name(self.vault, recipient)}')
+            source.setTextFormat(Qt.TextFormat.PlainText)
+            self.control_layout.addWidget(source)
+            self._quantity = FloatingLabelComboBox('Additional copies')
+            for n in (4, 8):
+                self._quantity.addItem(f'{n} copies', userData=n)
+            self._quantity.setCurrentIndex(1 if count == 8 else 0)
+            self.control_layout.addWidget(self._quantity)
+            self.control_layout.addWidget(copy_notice())
+            self._later = LocksmithCheckbox('Request copies later')
+            self._later.setChecked(later)
+            self.control_layout.addWidget(self._later)
+            self._later.toggled.connect(self._set_primary_button_idle)
+            self._quantity.currentIndexChanged.connect(self._set_primary_button_idle)
+            self.issue_button.setText(self._issue_label())
+            self.setFixedSize(560, 400)
 
     def _disconnect_doer_event_signal(self):
         if not getattr(self, '_doer_event_connected', False):
@@ -339,6 +374,14 @@ class IssueCredentialDialog(LocksmithDialog):
             self._auth_panel.batch_groups
         )
 
+    def _issue_label(self):
+        if self.resume:
+            return 'Resume issuance'
+        if self.primary:
+            verb = 'Authorize' if self._later.isChecked() else 'Request'
+            return f'{verb} {self._quantity.currentData()} copies'
+        return 'Issue Credential'
+
     def _show_issue_step(self):
         self.clear_error(resize_dialog=False)
         if self._dialog_resize_animation is not None:
@@ -358,9 +401,9 @@ class IssueCredentialDialog(LocksmithDialog):
         self._workflow_mode = "issue"
         self.cancel_button.setText("Cancel")
         self.cancel_button.setEnabled(True)
-        self.issue_button.setText("Resume issuance" if self.resume else "Issue Credential")
+        self.issue_button.setText(self._issue_label())
         self.issue_button.setEnabled(True)
-        self.setFixedSize(500, 720)
+        self.setFixedSize(560 if self.primary else 500, 400 if self.primary and not self.resume else 720)
         self._re_enable_scrollbars()
         self.center_on_parent()
 
@@ -371,7 +414,7 @@ class IssueCredentialDialog(LocksmithDialog):
         if self._workflow_mode == "auth":
             self.issue_button.setText("Authenticate")
         else:
-            self.issue_button.setText("Resume issuance" if self.resume else "Issue Credential")
+            self.issue_button.setText(self._issue_label())
 
     def _submit_auth_step(self):
         if not self._current_vault():
@@ -410,7 +453,7 @@ class IssueCredentialDialog(LocksmithDialog):
             # Get all schemas from the database
             for (said,), schemer in self.vault.hby.db.schema.getTopItemIter():
                 issuer_pre = self.vault.db.issuers.get(keys=(said,))
-                if not issuer_pre or self.vault.hby.habByPre(issuer_pre) is None:
+                if said == sedi.BULK_AUTH or not issuer_pre or self.vault.hby.habByPre(issuer_pre) is None:
                     continue
 
                 sed = schemer.sed
@@ -785,7 +828,7 @@ class IssueCredentialDialog(LocksmithDialog):
 
             # Generate and add widgets
             for field_def in field_defs:
-                if schema_said == SEDI_CORE_SCHEMA and field_def['name'] == 'primary':
+                if schema_said == sedi.BESPOKE_SOURCES['core'] and field_def['name'] == 'primary':
                     self._const_fields_values['primary'] = True
                     self.control_layout.addWidget(attribute_view(
                         'Primary credential', 'Yes. This form issues one credential to one recipient.'))
@@ -889,6 +932,9 @@ class IssueCredentialDialog(LocksmithDialog):
 
         # Get selected schema SAID
         schema_said = self.schema_dropdown.itemData(index)
+        if schema_said == sedi.BULK_AUTH:
+            self._clear_dynamic_fields()
+            return
         logger.info(f"Selected schema {schema_said}")
 
         if not schema_said:
@@ -1057,11 +1103,11 @@ class IssueCredentialDialog(LocksmithDialog):
             return
 
         # Validate fields
-        if not self.resume and not self._validate_fields():
+        if not (self.primary or self.resume) and not self._validate_fields():
             return
 
         schema_said = self.schema_dropdown.currentData()
-        issuer_pre = self.vault.db.issuers.get(keys=(schema_said,))
+        issuer_pre = self._saved_issuer if self.primary else self.vault.db.issuers.get(keys=(schema_said,))
         if self.resume and issuer_pre != self._saved_issuer:
             self.show_error('Select the original issuer for this schema before resuming.')
             return
@@ -1193,6 +1239,16 @@ class IssueCredentialDialog(LocksmithDialog):
             self._issuance_id = None
             logger.info(f"Credential issued successfully: {data.get('credential_said')}")
             self._issued_said = data['credential_said']
+            if self.primary:
+                if self.vault.db.bulk.get((self._issued_said,)).stopped:
+                    self.accept()
+                    return
+                self._grant_dialog = GrantCredentialDialog(self.app, self.parentWidget(), self._issued_said,
+                                                          'Bulk issuance', self._saved_issuer)
+                self.accept()
+                self._grant_dialog.open()
+                self._grant_dialog._on_grant()
+                return
             if self.request_said:
                 self.credential_created.emit(self._issued_said)
                 self.accept()
@@ -1228,11 +1284,16 @@ class IssueCredentialDialog(LocksmithDialog):
                 return
         schema_said = self.schema_dropdown.currentData()
         try:
+            if self.primary and not self.resume:
+                attributes = {'count': self._quantity.currentData(), 'requested': not self._later.isChecked(),
+                              'presentations': True}
+            else:
+                attributes = {} if self.resume else self._extract_credential_attributes()
             doer = IssueCredentialDoer(
                 app=self.app,
                 schema_said=schema_said,
                 recipient_pre=self.recipient_dropdown.currentData(),
-                attributes={} if self.resume else self._extract_credential_attributes(),
+                attributes=attributes, primary=self.primary,
                 edges=self._extract_edge_credentials(),
                 rules=self._parse_rules_from_schema(schema_said) or None,
                 codes=codes,
@@ -1244,7 +1305,8 @@ class IssueCredentialDialog(LocksmithDialog):
             self._issue_content_widget.setEnabled(False)
             self.issue_button.setEnabled(False)
             self.cancel_button.setEnabled(False)
-            self.issue_button.setText("Checking witness receipts…" if review_only else "Issuing...")
+            self.issue_button.setText("Checking witness receipts…" if review_only else
+                                      "Authorizing…" if self.primary else "Issuing...")
             self._issuance_id = doer.issuance_id
             self.vault.extend([doer])
 

@@ -258,7 +258,7 @@ def get_local_identifiers_for_dropdown(app):
 
 def list_eligible_local_identifiers(app):
     """
-    List root-namespace, non-group local identifiers.
+    List root-namespace, non-group identifiers outside dedicated copy sets.
 
     Args:
         app: Application instance with an open vault
@@ -272,11 +272,12 @@ def list_eligible_local_identifiers(app):
         logger.info("Eligible local identifier load skipped: vault or habery unavailable")
         return identifiers
 
-    logger.info("Loading eligible local identifiers")
+    from locksmith.core import sedi
 
+    reserved = sedi.copy_aids(app.vault)
     hby = app.vault.hby
     for (ns, alias), prefix in hby.db.names.getTopItemIter(keys=()):
-        if ns != "":
+        if ns != "" or prefix in reserved:
             continue
 
         hab = hby.habByName(alias)

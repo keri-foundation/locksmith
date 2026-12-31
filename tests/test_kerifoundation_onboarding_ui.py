@@ -122,6 +122,7 @@ class FakeHby:
 class FakeVault:
     def __init__(self, habs=None):
         self.hby = FakeHby(habs=habs)
+        self.db = SimpleNamespace(bulk=FakeNames([]))
 
 
 class FakeApp:
@@ -329,11 +330,13 @@ class TestOnboardingPhases:
             db.close()
 
     def test_existing_aid_selection_skips_alias_requirement(self, qapp, tmp_path):
-        app = FakeApp(habs=[FakeHab("existing-account", "AID_EXISTING")])
+        app = FakeApp(habs=[FakeHab("existing-account", "AID_EXISTING"), FakeHab("copy", "AID_COPY")])
+        app.vault.db.bulk = FakeNames([(("auth",), SimpleNamespace(aids=["AID_COPY"]))])
         page, db = _make_page(tmp_path, app=app)
         try:
             _show_page(qapp, page)
             _wait_for_preflight(qapp, page)
+            assert page._aid_selector.count() == 2  # New account and the ordinary identifier.
             page._aid_selector.setCurrentIndex(1)
             assert page.phase == PHASE_WITNESS_CHOICE
             assert page._alias_container.isHidden()

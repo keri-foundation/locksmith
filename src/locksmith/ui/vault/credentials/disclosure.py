@@ -188,7 +188,8 @@ class DisclosureSelection(QWidget):
 
     changed = Signal()
 
-    def __init__(self, vault, credential_said, selections=None, parent=None, *, requested=None, issuer_delivery=False):
+    def __init__(self, vault, credential_said, selections=None, parent=None, *, requested=None,
+                 issuer_delivery=False, compact=False):
         super().__init__(parent)
         self.vault, self.credential_said = vault, credential_said
         self.selections = selections if selections is not None else {}
@@ -207,6 +208,11 @@ class DisclosureSelection(QWidget):
         overview.setContentsMargins(0, 0, 0, 0)
         overview.addWidget(self.summary)
         layout.addWidget(self.overview)
+        if compact:
+            fields_panel = QWidget()
+            layout.addWidget(details_section('Choose optional fields', fields_panel))
+            layout = QVBoxLayout(fields_panel)
+            layout.setContentsMargins(0, 0, 0, 0)
         graph = requested[0] if requested and len(requested) == 1 else []
         requests = {}
         if graph and graph[0][:2] == plan[0][0][:2]:

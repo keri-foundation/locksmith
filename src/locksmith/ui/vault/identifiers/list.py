@@ -6,12 +6,15 @@ Identifier list content page (displayed within VaultPage container).
 """
 from typing import Dict, Any, TYPE_CHECKING, List
 
+from PySide6.QtCore import QSignalBlocker
 from PySide6.QtWidgets import QVBoxLayout, QSizePolicy
 from keri import help
 import keri.app.habbing as keri_habbing
 
 from locksmith.ui import colors
 from locksmith.ui.toolkit.tables import PaginatedTableWidget
+from locksmith.ui.toolkit.widgets.buttons import LocksmithCheckbox
+from locksmith.core import sedi
 from locksmith.core.grouping import check_pending_multisig
 from locksmith.ui.vault.shared.base_list_page import BaseListPage
 from locksmith.ui.vault.shared.export import export_identifier_to_cesr
@@ -81,6 +84,11 @@ class IdentifierListPage(BaseListPage):
             row_actions_callback=self._get_row_actions
         )
 
+        self.show_copies = LocksmithCheckbox('Show copy identifiers')
+        self.show_copies.hide()
+        self.show_copies.toggled.connect(self._load_identifier_data)
+        self.table.header.search_layout.addWidget(self.show_copies)
+
         # Connect signals
         self.table.search_changed.connect(self._on_search)
         self.table.page_changed.connect(self._on_page_changed)
@@ -101,8 +109,10 @@ class IdentifierListPage(BaseListPage):
         """
         try:
             identifier_data = []
+            reserved = sedi.copy_aids(self.app.vault)
+            self.show_copies.setVisible(bool(reserved))
             for (ns, alias), prefix in self.app.vault.hby.db.names.getTopItemIter(keys=()):
-                if ns != "":
+                if ns != "" or (prefix in reserved and not self.show_copies.isChecked()):
                     continue
 
                 hab = self.app.vault.hby.habByName(alias)
@@ -328,6 +338,8 @@ class IdentifierListPage(BaseListPage):
             vault_name: Name of the open vault
         """
         self.vault_name = vault_name
+        with QSignalBlocker(self.show_copies):
+            self.show_copies.setChecked(False)
 
         # Now that the vault is open and hby is available, load the data
         if self.app.vault and self.app.vault.hby:
@@ -350,6 +362,10 @@ class IdentifierListPage(BaseListPage):
             data: Event data dictionary
         """
         logger.debug(f"IdentifierListPage received doer_event: {doer_name} - {event_type}")
+
+        if doer_name == 'IssueCredentialDoer' and data.get('schema_said') == sedi.BULK_AUTH:
+            self._load_identifier_data()
+            return
 
         # Refresh list when an identifier is created
         if doer_name == "InceptDoer" and event_type == "identifier_created":

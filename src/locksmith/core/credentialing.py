@@ -2,6 +2,7 @@
 """Schema selection, native credential issuance, and the wallet's inventory."""
 from collections.abc import Mapping
 from copy import deepcopy
+from datetime import timedelta
 from functools import cache
 import json
 from time import monotonic
@@ -20,9 +21,10 @@ from keri.help import helping
 from keri.peer import exchanging
 
 from locksmith import resources_rc  # noqa: F401 - register bundled schemas
+from locksmith.core import sedi
 from locksmith.core.receipting import LocksmithReceiptor
 from locksmith.core.receipt_review import ReceiptReview, describe_receipt_event
-from locksmith.db.basing import IssuedCredential, PendingIssuance
+from locksmith.db.basing import BulkIssuance, IssuedCredential, PendingIssuance
 
 logger = help.ogler.getLogger(__name__)
 
@@ -168,7 +170,7 @@ def credential_state(vault, acdc, blinder=None, *, blinders=None):
         updates.append(update)
     try:
         return regeventing.vetBinds(rip=rip, updates=updates, db=vault.hby.db,
-                                   acdc=acdc, target=acdc.said,
+                                   acdc=acdc, target=acdc.said, sitProofs=vault.rgy.sitProofs,
                                    blinders=blinders if blinders is not None else [blinder])
     except kering.MissingAnchorError as ex:
         raise kering.MissingChainError(f'Missing issuer KEL evidence for {regk}') from ex
@@ -178,9 +180,7 @@ def authentication(vault, nest):
     """Use the pinned native issuer policy; do not infer it from the Grant signer."""
     acdc = nest.serder
     if acdc.sad.get('rd'):
-        proofs = [Blinder(clan=clan, qb64=b''.join(part.qb64b for part in proof))
-                  for clan, groups in ((BlindState, nest.bsqs), (BoundState, nest.bsss))
-                  for proof in groups]
+        proofs = regeventing.loadBlindProofs(nest.bsqs, nest.bsss)
         state = credential_state(vault, acdc, blinders=proofs)
         return {'et': state.state, 'dt': state.stamp, 'auth': 'registry'}
     # Keripy has no public standalone issuer-authentication entry point yet.
@@ -198,6 +198,76 @@ def authentication(vault, nest):
     attributes = acdc.sad.get('a')
     stamp = attributes.get('dt', '') if isinstance(attributes, Mapping) else ''
     return {'et': 'authenticated', 'dt': stamp, 'auth': 'anchor' if anchored else 'signature'}
+
+
+def grant_nodes(vault, grant_said, said=None):
+    """Verify a retained Grant and locate its origin among the disclosed nodes."""
+    grant = vault.hby.db.exns.get((grant_said,))
+    if grant is None or grant.route != '/ipex/grant' or grant.pvrsn.major != 2:
+        raise kering.ValidationError('Verified Grant for the requested origin credential not found')
+    origins = grant.sad['a'].get('o')
+    if not origins or (said is not None and origins != [said]):
+        raise kering.ValidationError('Grant does not disclose the requested origin credential')
+    exchanging.verify(vault.hby, grant)
+    nodes = exchanging.loadParsedNestedSubstreams(vault.hby, grant_said)
+    if not nodes or nodes[0].serder.said != origins[0]:
+        raise kering.ValidationError('Grant origin evidence is missing')
+    return grant, nodes[0], nodes
+
+
+def grant_openings(vault, grant):
+    """Combine retained openings with a verified unblind reply for this exchange."""
+    saved = (Blinder(data=data) for _, data in vault.db.openings.getTopItemIter(keys=(grant.said,)))
+    return vault.auxiliary.issuerBlinders(grant, extra=saved, store=vault.rgy.store)
+
+
+def add_openings(vault, grant, nodes):
+    """Add only matching issuer proofs to freshly parsed disclosure nodes."""
+    extra = {proof.said: proof for proof in grant_openings(vault, grant)}
+    if not extra:
+        return
+    store = vault.rgy.store
+    for node in nodes:
+        regk = node.serder.regid
+        if not regk or (head := store.headEvent(regk)) is None:
+            continue
+        proofs = {p.said: p for p in regeventing.loadBlindProofs(node.bsqs, node.bsss)}
+        for sn in range(head.sn, 0, -1):
+            update = store.seqEvent(regk, sn)
+            if update is None:
+                raise kering.MissingChainError(f'Missing registry update {sn} for {regk}')
+            blid = update.sad['b']
+            proof = proofs.get(blid) or extra.get(blid)
+            if proof is None:
+                break
+            target, state = regeventing.vetBlind(proof, blid=blid)
+            if target and target != node.serder.said:
+                break
+            if blid not in proofs:
+                groups = node.bsss if isinstance(proof.data, BoundState) else node.bsqs
+                groups.append(proof.data)
+            if target or state:
+                break
+
+
+def update_opening(vault, said, proof):
+    """Verify a new registry opening before retaining it for a held credential."""
+    record = vault.db.accepted.get((said,))
+    if record is None:
+        raise kering.ValidationError('Expected an accepted credential')
+    grant, origin, _ = grant_nodes(vault, record.grant, said)
+    acdc = origin.serder
+    if not acdc.regid or acdc.iseaid not in vault.hby.prefixes or grant.sad['ri'] != acdc.iseaid:
+        raise kering.ValidationError('Expected a registry credential held by this vault')
+    head = vault.rgy.store.headEvent(acdc.regid)
+    if head is None or head.sad.get('b') != proof.said:
+        raise kering.ValidationError('The opening does not match the current registry head')
+    proofs = {p.said: p for p in regeventing.loadBlindProofs(origin.bsqs, origin.bsss)}
+    proofs.update((p.said, p) for p in grant_openings(vault, grant))
+    proofs[proof.said] = proof
+    state = credential_state(vault, acdc, blinders=proofs.values())
+    vault.db.openings.put((record.grant, proof.said), proof.data)
+    return state
 
 
 def credential(vault, said, received=False, *, grant_said=None):
@@ -235,11 +305,7 @@ def credential(vault, said, received=False, *, grant_said=None):
             if record is None:
                 raise kering.ValidationError(f'Credential {said} is not in this wallet')
             grant_said = record.grant
-        grant = vault.hby.db.exns.get(keys=(grant_said,))
-        if (grant is None or grant.route != '/ipex/grant' or grant.pvrsn.major != 2
-                or grant.sad['a'].get('o') != [said]):
-            raise kering.ValidationError('Grant does not disclose the requested origin credential')
-        exchanging.verify(vault.hby, grant)
+        grant, nest, nests = grant_nodes(vault, grant_said, said)
         sender, recipient = grant.pre, grant.sad['ri']
         if exact_grant:
             created_at = grant.stamp
@@ -251,15 +317,15 @@ def credential(vault, said, received=False, *, grant_said=None):
             if (admit is not None and admit.route == '/ipex/admit'
                     and admit.pre == recipient and admit.sad['p'] == grant_said):
                 accepted_at = admit.stamp
-        nests = exchanging.loadParsedNestedSubstreams(vault.hby, grant_said)
-        nest = next((nest for nest in nests if nest.serder.said == said), None)
-        if nest is None:
-            raise kering.ValidationError('Grant origin evidence is missing')
         acdc = nest.serder
-        proof = exchanging.serializeParsedSubstream(nest)
-        artifacts = {other.serder.said: exchanging.serializeParsedSubstream(other)
-                     for other in nests if other.serder.said != said}
     try:
+        if grant_said:
+            add_openings(vault, grant, nests)
+        elif sedi.is_copy(acdc.sad) and (head := vault.rgy.store.head(acdc.regid)) and head.qb64 != record.update:
+            assigned = vault.db.copy_authorizations.get((acdc.israid, acdc.iseaid))
+            if assigned and assigned.credential == said and assigned.registry == acdc.regid:
+                nest.bsqs = [proof.data for proof in sedi.registry_openings(
+                    vault, assigned.authorization, assigned.index, acdc.regid, said)]
         if pending:
             raise kering.MissingChainError('Credential registry update is still pending')
         status = authentication(vault, nest)
@@ -267,6 +333,10 @@ def credential(vault, said, received=False, *, grant_said=None):
         status = {'et': 'pending', 'dt': ''}
     except kering.ValidationError:
         status = {'et': 'unknown', 'dt': ''}
+    if grant_said:
+        proof = exchanging.serializeParsedSubstream(nest)
+        artifacts = {other.serder.said: exchanging.serializeParsedSubstream(other)
+                     for other in nests if other.serder.said != said}
     schema = acdc.schema
     schemer = (scheming.Schemer(sed=schema) if isinstance(schema, Mapping)
                else vault.hby.db.schema.get(keys=(schema,)))
@@ -385,6 +455,23 @@ class CredentialUpdateDoer(doing.DoDoer):
         if not registry.anchorMsg(event.said):
             raise kering.ValidationError('Registry anchor is still pending')
 
+    def anchor_batch(self, registrar, master, events, receiptor, auths):
+        """Resume the same staged batch and publish only after witness quorum."""
+        from locksmith.core import registries
+
+        pending, _ = registrar.privateHead(master, master)
+        status = registrar.bulkStatus(master, pending.said)
+        if status and status.batch:
+            batch = status.batch
+            if tuple(event.said for event in events) != tuple(event.said for event in batch.children):
+                raise kering.MissingChainError('Finish the existing batch for this master first.')
+        else:
+            batch = registrar.stageBulk(master, events)
+        yield from self.anchor(master, batch.event, receiptor, auths)
+        registrar.finalizeBulk(batch)
+        for event in events:
+            registries.retain_inclusion(self.vault, event.said, self.vault.rgy.sitProofs[event.said])
+
     def receipt(self, hab, anchor, receiptor, auths):
         threshold = hab.kvy.fetchEstEvent(hab.pre, anchor.sn).bner.num
         if len(hab.db.wigs.get((hab.pre, anchor.said))) >= threshold:
@@ -470,12 +557,20 @@ class CredentialUpdateDoer(doing.DoDoer):
             yield self.tock
 
 
+def primary_core(vault, said):
+    view = credential(vault, said, received=True)
+    if not sedi.primary_holder(vault, view):
+        raise kering.ValidationError('Choose an accepted, active primary Core SEDI held by this vault.')
+    return view['sad']
+
+
 class IssueCredentialDoer(CredentialUpdateDoer):
     """Issue a native credential with the selected issuer authentication factor."""
 
     def __init__(self, app, schema_said, recipient_pre, attributes, edges=None, rules=None,
                  codes=None, signal_bridge=None, authentication='registry', nonce=None, request_said=None, resume=None,
-                 review_only=False, approval: ReceiptReview | None = None):
+                 review_only=False, approval: ReceiptReview | None = None, primary=None):
+        self.primary = primary
         self.resume = resume
         self.review_only = review_only
         self.approval = approval
@@ -497,7 +592,43 @@ class IssueCredentialDoer(CredentialUpdateDoer):
         self.signals = signal_bridge if signal_bridge is not None else self.vault.signals
         super().__init__(doers=[doing.doify(self.issue_credential_do)])
 
+    def _presentation_registries(self, aids):
+        from locksmith.core.registries import CreateRegistryDoer
+
+        registries = []
+        for aid in aids:
+            name = 'presentation-' + aid
+            registry = self.vault.rgy.registryByName(name)
+            if registry is None or self.vault.db.registry_creations.get((name,)):
+                worker = CreateRegistryDoer(self.vault, self.vault.hby.habByPre(aid), name)
+                self.extend([worker])
+                try:
+                    while not worker.done:
+                        yield self.tock
+                    if worker.error:
+                        raise ValueError(worker.error)
+                    registry = worker.registry
+                finally:
+                    self.remove([worker])
+            if registry.hab.pre != aid or registry.sn != 0:
+                raise ValueError('Choose an identifier with an unused presentation registry.')
+            registries.append(registry.regk)
+        return registries
+
     def _credential(self, hab, schemer, requested_registry, rip):
+        if self.schema_said == sedi.BULK_AUTH:
+            primary = primary_core(self.vault, self.primary)
+            if primary['a']['i'] != hab.pre or primary['i'] != self.recipient_pre or not rip:
+                raise ValueError('Only the holder can authorize the original issuer.')
+            aids = self.attributes['aids']
+            prds = self.attributes.get('prds') if self.attributes.get('presentations') else None
+            now = helping.nowUTC()
+            self.attributes = dict(u=Noncer().qb64, i=self.recipient_pre,
+                                   index=format(sedi.next_index(self.vault, self.primary), 'x'), aids=aids,
+                                   issued=helping.toIso8601(now), expires=helping.toIso8601(now + timedelta(days=7)))
+            if prds:
+                self.attributes['prds'] = prds
+            self.rules = dict(l='')
         properties = schemer.sed.get('properties', {})
         definitions = attribute_schemas(schemer.sed, aggregate=isinstance(self.attributes, list))
         if isinstance(self.attributes, list) or 'a' not in properties:
@@ -591,7 +722,14 @@ class IssueCredentialDoer(CredentialUpdateDoer):
         yield self.tock
         receiptor = None
         try:
-            issuer = self.vault.db.issuers.get(keys=(self.schema_said,))
+            if self.primary or self.schema_said == sedi.BULK_AUTH:
+                if not self.primary or self.schema_said != sedi.BULK_AUTH or self.request_said:
+                    raise ValueError('Start the authorization from the primary Core SEDI.')
+                issuer = primary_core(self.vault, self.primary)['a']['i']
+                self.edges = dict(primary=dict(n=self.primary, s=sedi.BESPOKE_SOURCES['core'], o='I2I'))
+                self.vault.hby.db.schema.put((sedi.BULK_AUTH,), builtin_schemas()[sedi.BULK_AUTH])
+            else:
+                issuer = self.vault.db.issuers.get(keys=(self.schema_said,))
             hab = self.vault.hby.habByPre(issuer)
             if hab is None or isinstance(hab, GroupHab):
                 raise ValueError('Select an individual local identifier for this schema')
@@ -602,7 +740,8 @@ class IssueCredentialDoer(CredentialUpdateDoer):
             schemer = self.vault.hby.db.schema.get(keys=(self.schema_said,))
             if schemer is None:
                 raise kering.ValidationError(f'Load credential schema {self.schema_said} before issuing it')
-            request = None
+            from locksmith.core import ipexing
+            request = self.vault.hby.db.exns.get((self.request_said,)) if self.request_said else None
             requested_registry = None
             operation = self.resume
             if operation is None:
@@ -617,13 +756,12 @@ class IssueCredentialDoer(CredentialUpdateDoer):
                 acdc = SerderACDC(raw=pending.raw.encode())
                 # Finish the saved credential even if its original Apply has closed.
                 if (acdc.israid != issuer or acdc.schema != self.schema_said or pending.recipient != self.recipient_pre
+                        or (self.primary and acdc.sad['e']['primary']['n'] != self.primary)
                         or self.authentication != ('registry' if rip else 'anchor')):
                     raise ValueError('The saved issuance does not match this issuer, subject, schema or authentication.')
             elif self.resume:
                 raise ValueError('This issuance is no longer pending. Check Issued Credentials.')
             elif self.request_said:
-                from locksmith.core import ipexing
-                request = self.vault.hby.db.exns.get((self.request_said,))
                 if ('Offer' not in ipexing.responses(self.vault, request) or request.sad['ri'] != issuer
                         or request.pre != self.recipient_pre or ipexing.request_schema(request) != self.schema_said):
                     raise ValueError('This request has changed. Review it before issuing.')
@@ -650,13 +788,13 @@ class IssueCredentialDoer(CredentialUpdateDoer):
                 yield from self.recover_receipts(hab, receiptor, self.auths, tip=tip, missing=missing, progress=progress)
             elif self.review_only:
                 return
-            if request:
+            if request and not resuming:
                 deadline = self.tyme + 60.0
                 waiting = False
                 while True:
                     if getattr(self.vault, 'closed', False):
                         raise ValueError('The vault is closed')
-                    if 'Offer' not in ipexing.responses(self.vault, request):
+                    if not resuming and 'Offer' not in ipexing.responses(self.vault, request):
                         raise ValueError('This request has changed. Review it before issuing.')
                     try:
                         requested_registry = ipexing.request_registry(self.vault, request, hab)
@@ -681,16 +819,46 @@ class IssueCredentialDoer(CredentialUpdateDoer):
                     raise ValueError('This schema does not declare an issuee presentation registry')
                 if hab.kever.serder.said != tip or self.vault.db.issuers.get((self.schema_said,)) != issuer:
                     raise ValueError('The issuer changed. Review this request before issuing.')
+            requested = self.primary and self.attributes.get('requested', False)
+            if self.primary and not resuming:
+                count = self.attributes['count']
+                if count not in (4, 8):
+                    raise ValueError('Choose four or eight copies.')
+                if any(b.primary == self.primary and b.active for _, b in self.vault.db.bulk.getTopItemIter()):
+                    raise ValueError('Finish the outstanding bulk request first.')
+                aids = []
+                for _ in range(count):
+                    alias = f'Core SEDI {uuid.uuid4().hex[:12]}'
+                    child = self.vault.hby.makeHab(name=alias)
+                    aids.append(child.pre)
+                    self.signals.emit_doer_event('InceptDoer', 'identifier_created',
+                                                 {'pre': child.pre, 'alias': alias, 'success': True})
+                    yield self.tock
+                self.attributes['aids'] = aids
+                if self.attributes.get('presentations'):
+                    self.attributes['prds'] = yield from self._presentation_registries(aids)
             if not resuming:
                 rip = messaging.regcept(israid=hab.pre) if self.authentication == 'registry' else None
                 acdc = self._credential(hab, schemer, requested_registry, rip)
             if requested_registry:
                 ipexing.check_requested_registry(request, acdc)
+            if sedi.is_copy(acdc.sad):
+                raise ValueError('A secondary Core requires an authorized issuer Offer and a signed Agree.')
             validate_schema(self.vault, acdc)
+            batch = None
+            if self.primary and not self.vault.db.bulk.get((acdc.said,)):
+                attrs = acdc.sad['a']
+                batch = BulkIssuance(self.primary, int(attrs['index'], 16), attrs['aids'], requested=requested)
+                if (batch.index != sedi.next_index(self.vault, self.primary)
+                        or not set(batch.aids).issubset(sedi.available_aids(self.app, issuer))):
+                    raise ValueError('Choose unused individual identifiers in this vault.')
+                sedi.check_authorization(acdc)
             if not resuming and self.authentication != 'signature':
                 pending = PendingIssuance(acdc.raw.decode(), self.recipient_pre, rip.raw.decode() if rip else '',
                                           Salter().qb64 if rip else '')
                 self.vault.db.pending_issuances.put(key, pending)
+            if batch:
+                self.vault.db.bulk.put((acdc.said,), batch)
             previous = self.vault.db.issued.get((acdc.said,))
             created_at = previous.created_at if previous else helping.nowIso8601()
 
@@ -768,6 +936,17 @@ class RevokeCredentialDoer(CredentialUpdateDoer):
             registry = self.vault.rgy.regs.get(acdc.regid)
             if registry is None or not record.blinder:
                 raise ValueError('This credential has no local revocable registry')
+            registrar = Registrar(self.vault.rgy)
+            master = None
+            if sedi.is_copy(acdc.sad):
+                assignment = self.vault.db.copy_authorizations.get((hab.pre, acdc.iseaid))
+                inclusion = self.vault.rgy.sitProofs.get(registry.regk)
+                if (not inclusion or not assignment or assignment.registry != registry.regk
+                        or assignment.credential != acdc.said):
+                    raise kering.MissingChainError('Missing the authorized copy or its registry inclusion.')
+                master = self.vault.rgy.regs[inclusion.master.said]
+                if not registrar.publishedBatches(master):
+                    raise kering.MissingChainError('The issuer has not recovered this bulk registry.')
             blinder = Blinder(clan=BlindState, qb64=record.blinder)
             if blinder.state == 'revoked':
                 update = self.vault.rgy.store.event(record.update)
@@ -776,7 +955,11 @@ class RevokeCredentialDoer(CredentialUpdateDoer):
             else:
                 if credential(self.vault, acdc.said)['status']['et'] != 'issued':
                     raise kering.ValidationError('Wait for verified issuance before revoking')
-                blinder, update = Registrar(rgy=self.vault.rgy).issue(registry, acdc, state='revoked')
+                options = {}
+                if master:
+                    salter = sedi.bulk_salt(self.vault, assignment.authorization)
+                    options = dict(salt=sedi.registry_salt(salter, assignment.index, registry.regk), slow=False)
+                blinder, update = registrar.issue(registry, acdc, state='revoked', **options)
                 record.blinder = blinder.qb64
                 record.update = update.said
                 record.stream = messagize(serder=acdc, bonds=[blinder.data], framed=False).decode()
@@ -788,7 +971,11 @@ class RevokeCredentialDoer(CredentialUpdateDoer):
                 auths[wit] = f'{code}#{helping.nowIso8601()}'
             receiptor = LocksmithReceiptor(hby=self.vault.hby)
             self.extend([receiptor])
-            yield from self.anchor(registry, update, receiptor, auths)
+            if master:
+                if update.said not in self.vault.rgy.sitProofs:
+                    yield from self.anchor_batch(registrar, master, [update], receiptor, auths)
+            else:
+                yield from self.anchor(registry, update, receiptor, auths)
             if credential_state(self.vault, acdc, blinder).state != 'revoked':
                 raise kering.ValidationError('The registry does not verify this revocation')
             self.vault.signals.emit_doer_event('RevokeCredentialDoer', 'credential_revoked', {

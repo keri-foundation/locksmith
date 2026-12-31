@@ -10,7 +10,7 @@ from locksmith.ui.toolkit.widgets import LocksmithButton, LocksmithDialog, Locks
 from locksmith.ui.toolkit.widgets.fields import FloatingLabelComboBox
 from locksmith.ui.vault.credentials.disclosure import DisclosureFields, DisclosureSelection, RegistryCheckWait
 from locksmith.ui.vault.credentials.presentation import (
-    attribute_label, credential_details, credential_name, identifier_name,
+    attribute_label, copy_usage, credential_details, credential_name, identifier_name,
 )
 from locksmith.ui.vault.remotes.add import AddRemoteIdentifierDialog
 from locksmith.ui.vault.shared.witness_auth_mixin import WitnessAuthenticationPanel
@@ -164,29 +164,50 @@ class StartExchangeDialog(LocksmithDialog):
             self.offer_explanation = QLabel()
             self.offer_explanation.setWordWrap(True)
             layout.addWidget(self.offer_explanation)
+        views = credentialing.credentials(self.vault, received=True if received else None) if action == 'Offer' else []
+        self._copies = {}
+        self._original = None
+        self._chosen_copy = None
+        if received and credential_said:
+            for primary, copies in sedi.copy_groups(self.vault, views).items():
+                if credential_said == primary or any(c.said == credential_said for c in copies):
+                    self._original = primary
+                    self._copies = {c.said: c for c in copies if c.active}
+                    if credential_said != primary:
+                        self._chosen_copy = credential_said
+                    break
         self.sender = FloatingLabelComboBox('Your identifier')
         for identifier in list_eligible_local_identifiers(app):
             self.sender.addItem(self._name(identifier['prefix']), identifier['prefix'])
-        if self.sender.count() != 1:
+        if self.sender.count() != 1 and not self._original:
             self.sender.setCurrentIndex(-1)
             layout.addWidget(self.sender)
         else:
             self.sender.hide()
         self.recipient = FloatingLabelComboBox('To')
         layout.addWidget(self.recipient)
-        self.selection = FloatingLabelComboBox('Credential type' if action == 'Apply' else 'Credential')
+        label = 'Credential type' if action == 'Apply' else 'Credential'
+        self.selection = FloatingLabelComboBox('Identity' if self._original else label)
         if action == 'Apply':
             self.schemas = credentialing.request_schemas(self.vault)
             self.selection.addItem('Choose credential type', None)
             for said, schemer in self.schemas.items():
                 self.selection.addItem(credential_name(schemer.sed), said)
+        elif self._original:
+            self.selection.combo_box.setPlaceholderText('Choose an identity')
+            for copy in self._copies.values():
+                self.selection.addItem(f'Copy {copy.number} · {copy_usage(self.vault, copy)}', copy.said)
+                self.sender.addItem(self._name(copy.aid), copy.aid)
+            if any(v['sad']['d'] == self._original and v['status']['et'] == 'issued' for v in views):
+                self.selection.addItem('Original identifier', self._original)
+            self.selection.setCurrentIndex(-1)
         else:
-            for view in credentialing.credentials(self.vault, received=True if received else None):
+            for view in views:
                 if view['status']['et'] in ('issued', 'authenticated'):
                     self.selection.addItem(credential_name(view['schema']) + ' · ' + view['sad']['d'][:8] + '…',
                                            view['sad']['d'])
         selected = schema if action == 'Apply' else credential_said
-        if selected:
+        if selected and not self._original:
             self.selection.setCurrentIndex(self.selection.combo_box.findData(selected))
             self.selection.setEnabled(False)
         layout.addWidget(self.selection)
@@ -226,9 +247,9 @@ class StartExchangeDialog(LocksmithDialog):
         buttons.addStretch()
         buttons.addWidget(cancel)
         buttons.addWidget(self.send_button)
-        title = 'Offer credential'
+        title = 'Share SEDI Core' if self._original else 'Offer credential'
         if action == 'Apply':
-            title = 'Request credential' if intent == 'issuance' else 'Request presentation'
+            title = 'Request presentation' if intent == 'presentation' else 'Request credential'
         super().__init__(parent, title=title,
                          content=content, buttons=buttons, show_title_divider=False)
         self.error_label.setTextFormat(Qt.TextFormat.PlainText)
@@ -237,7 +258,7 @@ class StartExchangeDialog(LocksmithDialog):
         cancel.clicked.connect(self.close)
         self.send_button.clicked.connect(self._send)
         self.sender.currentIndexChanged.connect(self._update_recipients)
-        self.recipient.currentIndexChanged.connect(self._select_sender)
+        self.recipient.currentIndexChanged.connect(self._recipient_changed)
         self.selection.currentIndexChanged.connect(self._select_sender)
         self.vault.signals.doer_event.connect(self._request_event)
         self.finished.connect(self._finished)
@@ -260,6 +281,7 @@ class StartExchangeDialog(LocksmithDialog):
         selected = self.recipient.currentData()
         peers = {contact['id'] for contact in self.vault.org.list()}
         peers.update(self.vault.hby.prefixes)
+        peers.difference_update(sedi.copy_aids(self.vault))
         peers.discard(self.sender.currentData())
         with QSignalBlocker(self.recipient):
             self.recipient.clear()
@@ -268,9 +290,24 @@ class StartExchangeDialog(LocksmithDialog):
                 self.recipient.addItem(self._name(pre), pre)
             self.recipient.setCurrentIndex(max(0, self.recipient.combo_box.findData(selected)))
         if self.action == 'Offer':
-            self._select_sender()
+            self._recipient_changed()
         else:
             self._check_route()
+
+    def _recipient_changed(self, *_):
+        if self._original:
+            # Choices for one contact must not carry over to a different contact.
+            for offer in self._offers.values():
+                offer.hide()
+                offer.deleteLater()
+            self._offers.clear()
+            peer = self.recipient.currentData()
+            previous = next((c.said for c in self._copies.values() if peer in c.recipients), None)
+            unused = next((c.said for c in self._copies.values() if not c.recipients), None)
+            choice = self._chosen_copy or previous or (unused if peer else None)
+            with QSignalBlocker(self.selection):
+                self.selection.setCurrentIndex(self.selection.combo_box.findData(choice) if choice else -1)
+        self._select_sender()
 
     def _select_sender(self, *_):
         if self._closed or self.app.vault is not self.vault or getattr(self.vault, 'closed', False):
@@ -291,7 +328,12 @@ class StartExchangeDialog(LocksmithDialog):
                     self._requests[said].show()
             except ValueError as error:
                 self._offer_error = str(error)
-        if self.action == 'Offer' and self.selection.currentData() and self.sender.currentData() is None:
+        if self._original:
+            said = self.selection.currentData()
+            pre = credentialing.credential(self.vault, said, received=True)['subject'] if said else None
+            with QSignalBlocker(self.sender):
+                self.sender.setCurrentIndex(self.sender.combo_box.findData(pre) if pre else -1)
+        elif self.action == 'Offer' and self.selection.currentData() and self.sender.currentData() is None:
             said = self.selection.currentData()
             view = credentialing.credential(self.vault, said, received=self.received)
             pre = (view['sad']['i'] if not self.received and self.vault.db.issued.get((said,))
@@ -306,9 +348,10 @@ class StartExchangeDialog(LocksmithDialog):
                 offer.hide()
             self._offer_error = ''
             self._issuer_delivery = False
-            self.offer_explanation.setText(
-                'Choose what you are willing to share. Optional fields start unselected. '
-                'The presentation offer names your choices; values are shared after agreement.')
+            self.offer_explanation.setVisible(not self._original)
+            if self._original and self.recipient.currentData() and not self.selection.currentData():
+                self.offer_explanation.setText('No unused copies. Choose an identity or request more copies.')
+                self.offer_explanation.show()
             try:
                 said = self.selection.currentData()
                 if said:
@@ -331,11 +374,20 @@ class StartExchangeDialog(LocksmithDialog):
                             self.preview.layout().addWidget(offer)
                         self._issuance_offers[said].show()
                     else:
-                        self.offer_explanation.setText(
-                            'Choose what you are willing to share. Optional fields start unselected. '
-                            'The presentation offer names your choices; values are shared after agreement.')
+                        if self._original:
+                            copy = self._copies.get(said)
+                            if not copy:
+                                self.offer_explanation.setText('This shares your original identifier.')
+                                self.offer_explanation.show()
+                            elif copy.recipients and self.recipient.currentData() not in copy.recipients:
+                                self.offer_explanation.setText('Reusing this identifier can link you across contacts.')
+                                self.offer_explanation.show()
+                        else:
+                            self.offer_explanation.setText(
+                                'Choose what you are willing to share. Optional fields start unselected. '
+                                'The presentation offer names your choices; values are shared after agreement.')
                         if said not in self._offers:
-                            offer = DisclosureSelection(self.vault, said)
+                            offer = DisclosureSelection(self.vault, said, compact=bool(self._original))
                             offer.changed.connect(self._check_route)
                             self._offers[said] = offer
                             self.preview.layout().addWidget(offer)
@@ -488,6 +540,10 @@ class StartExchangeDialog(LocksmithDialog):
             hab = self.vault.hby.habByPre(self.sender.currentData())
             if hab is None:
                 raise ValueError('Choose your identifier')
+            if copy := self._copies.get(self.selection.currentData()):
+                peers = sedi.copy_recipients(self.vault, [copy.aid])[copy.aid]
+                if peers != copy.recipients:
+                    raise ValueError('This copy was used elsewhere. Reopen the offer to choose an identity.')
             if prepare_messaging(self, self.app, hab, self._send, self._messaging_error):
                 return
             selection = {'schema' if self.action == 'Apply' else 'credential_said': self.selection.currentData()}
@@ -531,7 +587,7 @@ class StartExchangeDialog(LocksmithDialog):
             self.accept()
             self.submitted.emit(said)
         except Exception as error:
-            if self.action == 'Offer' and isinstance(error, credentialing.RegistryCheckPending):
+            if isinstance(error, credentialing.RegistryCheckPending):
                 self.error.hide()
                 self.registry_wait.wait(error)
                 return

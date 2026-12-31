@@ -215,11 +215,10 @@ class MailboxDirector(doing.DoDoer):
                 msg = bytearray(Texter(qb64=frame.raw).raw)
                 version = kering.Vrsn_2_0
                 try:
-                    v1_body = (kering.sniff(msg) == kering.Colds.msg
-                               and kering.smell(msg).pvrsn == kering.Vrsn_1_0)
+                    header = kering.smell(msg) if kering.sniff(msg) == kering.Colds.msg else None
                 except kering.KeriError:
-                    v1_body = False  # Let the parser discard the malformed frame.
-                if v1_body:
+                    header = None  # Let the parser discard the malformed frame.
+                if header and header.pvrsn == kering.Vrsn_1_0:
                     # V1 bodies do not identify their attachment genus. Extract
                     # the whole frame without validation before choosing V1.
                     try:
@@ -228,12 +227,21 @@ class MailboxDirector(doing.DoDoer):
                             version=kering.Vrsn_2_0, processive=False)
                     except Exception:
                         version = kering.Vrsn_1_0
+                self.defer_frame = False
                 try:
-                    self.parser.parse(ims=msg, version=version, local=False)
+                    if header and header.proto == kering.Protocols.acdc and header.pvrsn == kering.Vrsn_2_0:
+                        from locksmith.core.registries import receive_copy_event
+                        try:
+                            receive_copy_event(self, msg)
+                        except (kering.MissingAnchorError, kering.MissingChainError):
+                            self.defer_frame = True
+                    else:
+                        self.parser.parse(ims=msg, version=version, local=False)
                 except Exception:
                     logger.exception('Mailbox frame could not be processed')
-                # Native processing owns the message once the parser has run.
-                self.db.inbox.rem(keys)
+                # Retain an early key query or registry event until its signed evidence arrives.
+                if not self.defer_frame:
+                    self.db.inbox.rem(keys)
                 yield self.tock
             yield 1.0
 

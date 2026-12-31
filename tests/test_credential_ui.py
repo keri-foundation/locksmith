@@ -7,7 +7,7 @@ from types import MethodType, SimpleNamespace
 import pytest
 from PySide6.QtCore import QTimer
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QCheckBox, QFileDialog, QLabel, QWidget
+from PySide6.QtWidgets import QCheckBox, QFileDialog, QLabel, QMessageBox, QWidget
 from hio.base import doing
 from keri import kering
 from keri.acdc import Registrar, Regery, acdcmap, ipexing as native_ipexing
@@ -16,8 +16,8 @@ from keri.core import Noncer, messagize, parsing, scheming, SerderACDC, SerderKE
 from keri.peer import exchanging
 
 from locksmith.core import ipexing
-from test_keri_v2_compat import ipex_vaults as ipex_vaults
-from test_registries import service as registry_service, _advance
+from test_keri_v2_compat import ipex_mailbox as ipex_mailbox, ipex_vaults as ipex_vaults
+from test_registries import service as registry_service, _advance, _anchor
 from locksmith.core.credentialing import IssueCredentialDoer
 from locksmith.core.signals import DoerSignalBridge
 from locksmith.db.basing import GrantReceipt, IpexSubmission, IssuedCredential, LocksmithBaser
@@ -126,11 +126,10 @@ def wallet(qapp, mailbox_routes):
             signals = DoerSignalBridge()
             exc = exchanging.Exchanger(hby=hby, handlers=[])
             hby.kvy.exc = exc
-            for verb in ('apply', 'offer', 'agree', 'grant', 'admit', 'spurn'):
-                exc.addHandler(ipexing.IpexHandler(f'/ipex/{verb}', hby, notifier, rgy, signals=signals))
             queued = []
             vault = SimpleNamespace(hby=hby, rgy=rgy, db=db, org=organizing.Organizer(hby=hby),
                                     exc=exc, signals=signals, notifier=notifier, extend=queued.extend, doers=queued, kvy=hby.kvy)
+            vault.auxiliary = ipexing.load_handlers(vault)
             vault.mbx = SimpleNamespace(parser=parsing.Parser(kvy=hby.kvy, exc=exc, version=kering.Vrsn_2_0))
             app = SimpleNamespace(hby=hby, vault=vault, queued=queued)
             return app
@@ -723,6 +722,641 @@ def test_individual_core_issuance_supplies_primary(wallet):
     assert dialog._extract_credential_attributes()['primary'] is True
     assert not any('bulk issued' in box.text().lower() for box in dialog.findChildren(QCheckBox))
     assert 'Primary credential' in {label.text() for label in dialog.findChildren(QLabel)}
+
+
+@pytest.mark.parametrize('count,later', [(4, True), (8, False)])
+def test_bulk_core_issuance(ipex_vaults, ipex_mailbox, monkeypatch, count, later):
+    from keri.core import Salter
+    from locksmith.core import credentialing, registries, sedi
+    from locksmith.core.messaging import delivery_route
+    from test_credentialing import _issue
+    from test_ipex_policy import _introduce
+    from test_keri_v2_compat import _deliver_ipex
+
+    def advance(app, done):
+        for _ in range(1024):
+            app.qtask.run()
+            if done():
+                return
+        pytest.fail('Wallet operation did not complete')
+
+    # The HTTP fixture connects one mailbox topic at a time. Hold the other
+    # signed messages in the real outbox until we choose their delivery order.
+    selected = None
+    send = ipexing.SendIpexDoer.sendDo
+
+    def send_selected(self, **kwa):
+        if self.said == selected:
+            yield from send(self, **kwa)
+
+    monkeypatch.setattr(ipexing.SendIpexDoer, 'sendDo', send_selected)
+
+    def deliver(sender, receiver, message, **kwa):
+        nonlocal selected
+        selected = message
+        exn = sender.hby.db.exns.get((message,))
+        ipex_mailbox(sender, receiver, sender.hby.habByPre(exn.pre), exn, None,
+                     queued=True, timeout=20, **kwa)
+
+    source, target = ipex_vaults('core-state'), ipex_vaults('core-citizen')
+    issuer = source.hby.makeHab(name='issuer')
+    holder = target.hby.makeHab(name='citizen')
+    _introduce(target, source)
+    registry = Registrar(target.rgy).makeRegistry('presentations', holder.pre)
+    _anchor(holder, registry, target.rgy.store.event(registry.regk))
+
+    schemas = {entry.sed['title']: entry for entry in credentialing.builtin_schemas().values()}
+    unit, agent, core = (schemas[f'SEDI {name} Schema'] for name in ('Organizational Unit', 'Issuing Agent', 'Core'))
+    for schemer in (unit, agent, core):
+        source.hby.db.schema.pin((schemer.said,), schemer)
+        source.vault.db.issuers.pin((schemer.said,), issuer.pre)
+    stamp = '2026-12-16T00:00:00Z'
+    unit_said = _issue(source, unit, issuer, {'unit': 'Licensing', 'issuedDate': stamp}, rules={'l': ''})
+    authority = {'issuedDate': stamp, 'role': 'Issuer', 'name': {'value': 'Agent'}}
+    if later:
+        authority['rd'] = Registrar(source.rgy).makeRegistry('agent-presentations', issuer.pre).regk
+    agent_said = _issue(source, agent, issuer, authority,
+                        edges={'orgUnit': {'n': unit_said, 's': unit.said, 'o': 'I2I'}}, rules={'l': ''})
+    attributes = {key: {'value': value} for key, value in dict(
+        givenName='Alice', middleName='', familyName='Example', nameSuffix='', birthDate='2000-01-01',
+        facialImageProof='', legalPresenceStatus='citizen', issuedDate=stamp, expirationDate='2030-01-01').items()}
+    said = _issue(source, core, holder, dict(attributes, primary=True, rd=registry.regk),
+                  edges={'utahAgent': {'n': agent_said, 's': agent.said, 'o': 'I2I'}}, rules={'l': ''})
+    grant, atc = ipexing.grant(source.vault, issuer, said, holder.pre)
+    ipexing.submit(source.vault, issuer, grant, atc)
+    advance(source, lambda: source.vault.db.outbox.get((grant.said,)))
+    _introduce(source, target)
+    for regk in source.rgy.regs:
+        registries.ingest(target.vault, regk, source.rgy.store.cloneTel(regk))
+    deliver(source, target, grant.said)
+    parent = QWidget()
+    parent.app = target
+    review = AcceptGrantDialog(target, parent, grant.said, save=False)
+    assert review.bulk_count.currentData() == 0 and review.admit_button.text() == 'Add credential'
+    review.bulk_count.setCurrentIndex(1 if count == 4 else 2)
+    assert review.admit_button.text() == f'Add and request {count} copies'
+    review.bulk_later.setChecked(later)
+    if later:
+        assert review.admit_button.text() == f'Add and authorize {count} copies'
+    review.admit_button.click()
+    deliver(target, source, review._pending_said)
+    issue = parent.findChild(IssueCredentialDialog)
+    with monkeypatch.context() as wait:
+        wait.setattr(target.vault, 'registry_evidence', SimpleNamespace(
+            observer_url='http://observer.example', errors={}, published=lambda reg: True,
+            ensure=lambda reg, hab: hab.pre != holder.pre))
+        advance(target, lambda: hasattr(issue, '_issued_said'))
+        dialog = parent.findChild(GrantCredentialDialog)
+        assert dialog.action_button.text() == 'Checking observer…'
+        assert not dialog._pending_said
+    authorization = issue._issued_said
+    auth = credentialing.credential(target.vault, authorization)['sad']
+    copies = auth['a']['aids']
+    assert len(set(copies)) == count and holder.pre not in copies
+    assert auth['s'] == 'EFcC48RyJKClqRrjRaIX3kiBTcmQOM0e2JiFoxv2EuJ2'
+    assert 'rd' not in auth['a']
+    prds = auth['a']['prds']
+    assert [target.rgy.store.seqEvent(rid, 0).israid for rid in prds] == copies
+    assert len({registry.regk, auth['rd'], *prds}) == count + 2
+    assert auth['a']['index'] == '0' and auth['a']['i'] == issuer.pre
+    for invalid in (dict(index='00'), dict(aids=[copies[0]] * 2), dict(prds=prds[:1]),
+                    dict(prds=[auth['rd'], prds[1]]), dict(expires=stamp)):
+        bad = SerderACDC(sad={**auth, 'a': {**auth['a'], **invalid}}, makify=True)
+        with pytest.raises(kering.ValidationError):
+            sedi.check_authorization(bad)
+    assert auth['e']['primary']['n'] == said and auth['e']['primary']['o'] == 'I2I'
+    assert not dialog.recipient_dropdown.isEnabled()
+    target.vault.signals.emit_doer_event('RegistryEvidence', 'status_checked', {
+        'operation': 'fetch', 'registry': auth['rd'], 'success': True})
+    _wait_for(lambda: dialog._pending_said)
+    advance(target, lambda: target.vault.db.outbox.get((dialog._pending_said,)))
+    presentation = dialog._pending_said
+    deliver(target, source, presentation, query=True)
+    assert all(aid in source.hby.kevers and delivery_route(issuer, aid) for aid in copies)
+    for reg in (registry.regk, auth['rd'], *prds):
+        registries.ingest(source.vault, reg, target.rgy.store.cloneTel(reg))
+    source.vault.exc.processEscrow()
+    assert list(source.vault.db.inbox.getTopItemIter())
+    _deliver_ipex(source.vault, b'')  # Retry the query after the Grant leaves escrow.
+    source.close_vault()
+    source = ipex_vaults('core-state')
+    issuer = source.hby.habByPre(issuer.pre)
+    state_parent = QWidget()
+    state_parent.app = source
+    activity = CredentialActivityPage(state_parent)
+    activity.set_vault_name(source.hby.name)
+    activity.show_exchange(presentation)
+    _wait_for(lambda: activity._response_dialog)
+    acceptance = activity._response_dialog
+    assert acceptance.admit_button.text() == 'Accept and issue on request'
+    with monkeypatch.context() as wait:
+        checks = set()
+        wait.setattr(source.vault, 'registry_evidence', SimpleNamespace(
+            observer_url='http://observer.example', errors={}, published=lambda reg: True,
+            ensure=lambda reg, hab: checks.add(reg) or reg not in prds))
+        acceptance.admit_button.click()
+        assert checks.issuperset(prds) and not acceptance.admit_button.isEnabled()
+        assert not source.hby.db.erpy.get((presentation,))
+    source.vault.signals.emit_doer_event('RegistryEvidence', 'status_checked', {
+        'operation': 'fetch', 'registry': acceptance.registry_wait.pending[0], 'success': True})
+    _wait_for(lambda: acceptance._pending_said)
+    admit = source.hby.db.exns.get((acceptance._pending_said,))
+    state_keys = source.vault.db.grant_keys.get((presentation,))
+    # The authorization key reply must still match after a restart.
+    target.close_vault()
+    target = parent.app = ipex_vaults('core-citizen')
+    deliver(source, target, admit.said)
+    assert target.vault.db.grant_keys.get((presentation,)).salt == state_keys.salt
+
+    with pytest.raises(kering.ValidationError, match='already closed'):
+        ipexing.grant(target.vault, target.hby.habByPre(holder.pre), authorization, issuer.pre)
+    if later:
+        source.close_vault()
+        source = state_parent.app = ipex_vaults('core-state')
+        issuer = source.hby.habByPre(issuer.pre)
+        activity = CredentialActivityPage(state_parent)
+        activity.set_vault_name(source.hby.name)
+        for _ in range(80):
+            target.qtask.run()
+        assert not any(item.request for item in target.vault.db.bulk.get((authorization,)).pending.values())
+        target.close_vault()
+        target = parent.app = ipex_vaults('core-citizen')
+        page = ReceivedCredentialsListPage(parent=parent)
+        page.set_vault_name(target.hby.name)
+        request_button = page.table.table.cellWidget(0, page.table.columns.index('Status'))
+        assert request_button.text() == 'Request copies'
+        assert page.table.table.cellWidget(0, 0) is None
+        request_button.click()
+    primary = credentialing.credential(source.vault, said)['sad']
+    registrar = Registrar(source.rgy)
+    observer = ipex_vaults('core-observer')
+    children = []
+    master = None
+
+    def observe():
+        _introduce(source, observer)
+        state = observer.rgy.sitStates.get(master.regk)
+        for batch in registrar.publishedBatches(master, afterMasterSn=len(state.updates) if state else 0):
+            observer.rgy.ingestSitBatch(batch)
+
+    def poll_copy(child, grant, history, *, drop_grant=False):
+        # Simulate a private response from the issuer before the Observer syncs.
+        assert not observer.rgy.store.head(child.regk)
+        proofs = {event.said: source.rgy.sitProofs[event.said] for event in registries._events(history)}
+        polls = []
+
+        def lookup(hab, signer, regk):
+            assert (hab.pre, signer) == (holder.pre, issuer.pre)
+            assert regk == child.regk  # Siblings with only an Agree must not poll.
+            polls.append(runner.tyme)
+            job = doing.Doer()
+            job.recur = lambda tyme: True
+            job.error, job.result = '', None
+            if drop_grant:
+                # The Grant leaves proof escrow while the request is in flight.
+                wait.delitem(target.vault.auxiliary.grants, grant.said)
+            if drop_grant or len(polls) == 2:
+                assert not target.rgy.store.seqEvent(regk, 1)
+                job.result = (history, proofs)
+            return job
+
+        worker = registries.RegistryEvidenceDoer(target.vault, private_fetch=lookup)
+        worker.observer_url = 'https://observer.example'
+        list(worker._discover(set()))
+        assert child.regk not in worker._requests
+        runner = doing.Doist(doers=[worker], tock=0.25, limit=worker.Refresh + 5)
+        with monkeypatch.context() as wait:
+            wait.setattr(registries, 'monotonic', lambda: runner.tyme)
+            runner.do()
+        if drop_grant:
+            assert len(polls) == 1 and not target.rgy.store.seqEvent(child.regk, 1)
+        else:
+            assert len(polls) == 2 and polls[1] - polls[0] >= worker.Refresh
+            assert target.rgy.store.seqEvent(child.regk, 1)
+
+    def response(said):
+        key = issuer.pre, source.hby.db.exns.get((said,)).pre
+        advance(source, lambda: source.hby.db.erpy.get((said,)) or source.vault.db.copy_authorizations.get(key).error)
+        assert not source.vault.db.copy_authorizations.get(key).error
+        reply = source.hby.db.erpy.get((said,)).qb64
+        assert source.vault.db.outbox.get((reply,))
+        return reply
+
+    wrong = source.hby.makeHab(name='other-issuer')
+    # All Applies must be durable before any Offer, including after a restart.
+    advance(target, lambda: all(item.request for item in target.vault.db.bulk.get((authorization,)).pending.values()))
+    requests = {aid: item.request for aid, item in target.vault.db.bulk.get((authorization,)).pending.items()}
+    assert len(set(requests.values())) == count
+    target.close_vault()
+    target = parent.app = ipex_vaults('core-citizen')
+    for aid, prd in zip(copies, prds, strict=True):
+        request = requests[aid]
+        assert target.vault.db.outbox.get((request,))
+        if aid == copies[0]:
+            hab = target.hby.habByPre(aid)
+            # A different signed request from the same AID must not consume its allowance.
+            original = target.hby.db.exns.get((request,))
+            other, atc = native_ipexing.apply(hab, issuer.pre, '', attrs={'preg': prds[1]},
+                                              modifiers=original.sad['q'], ax=[True])
+            _deliver_ipex(source.vault, other.raw + atc)
+            assert source.vault.exc.complete(other.said)
+            assert not source.vault.db.copy_authorizations.get((issuer.pre, aid)).request
+        deliver(target, source, request)
+        apply = source.hby.db.exns.get((request,))
+        assert apply.pre == aid and apply.route == '/ipex/apply' and apply.sad['ri'] == issuer.pre
+        assert apply.sad['a']['preg'] == prd
+        assert [entry[0] for entry in apply.sad['q']['dp'][0]] == [core.said, agent.said, unit.said]
+        assert not next(ipexing.iter_exchanges(source.vault, root_said=request))['actions']
+    agreements = []
+    salter = Salter(qb64=state_keys.salt)
+    for index, aid in enumerate(copies):
+        request = requests[aid]
+        offer = response(request)
+        assert source.hby.db.exns.get((offer,)).sad['p'] == request
+        copy = exchanging.loadParsedNestedSubstreams(source.hby, offer)[0].serder
+        child = source.rgy.regs[copy.regid]
+        children.append(child)
+        assert source.rgy.store.headEvent(child.regk).sn == 0
+        if not index:
+            master = source.rgy.regs[source.rgy.sitProofs[child.regk].master.said]
+            creation, = registrar.publishedBatches(master)
+            assert len(creation.children) == count
+            worker = registries.RegistryEvidenceDoer(source.vault)
+            list(worker._discover(set()))
+            direct = {reg for reg, _, _ in worker._publications()}
+            assert master.regk in direct and direct.isdisjoint(rip.said for rip in creation.children)
+            with pytest.raises(kering.ValidationError, match='signed Apply'):
+                ipexing.offer_copy(source.vault, wrong, child.regk, request)
+            with pytest.raises(kering.ValidationError, match='own registry'):
+                ipexing.offer_copy(source.vault, issuer, primary['rd'], request)
+            with pytest.raises(kering.ValidationError, match='signed Apply'):
+                ipexing.offer_copy(source.vault, issuer, child.regk, presentation)
+        elif index == 1:
+            with pytest.raises(kering.ValidationError, match='different Offer'):
+                ipexing.offer_copy(source.vault, issuer, children[0].regk, request)
+            assert source.vault.db.copy_authorizations.get((issuer.pre, aid)).registry == child.regk
+        assert copy.uuid == Noncer(raw=salter.stretch(size=16, path=f'{index:x}', slow=False)).qb64
+        assert copy.iseaid == aid and copy.sad['a']['rd'] == prds[index]
+        if not index:
+            with pytest.raises(kering.ValidationError, match='live signed Agree'):
+                ipexing.issue_copy(source.vault, issuer, offer)
+            source.vault.db.outbox.rem((offer,))  # Interrupted after retaining the Offer.
+            advance(source, lambda: source.vault.db.outbox.get((offer,)))
+            assert source.hby.db.erpy.get((request,)).qb64 == offer
+        deliver(source, target, offer)
+        assert target.hby.db.exns.get((offer,)).sad['p'] == request
+        assert not next(ipexing.iter_exchanges(target.vault, root_said=request))['actions']
+        advance(target, lambda: target.hby.db.erpy.get((offer,)))
+        agree = target.hby.db.erpy.get((offer,)).qb64
+        item = target.vault.db.bulk.get((authorization,)).pending[aid]
+        assert item.registry == child.regk and item.offer == offer
+        if not index:
+            selected = agree
+            target.vault.db.outbox.rem((agree,))
+            target.close_vault()
+            target = parent.app = ipex_vaults('core-citizen')
+            with monkeypatch.context() as wait:
+                checks = []
+                wait.setattr(target.vault, 'registry_evidence', SimpleNamespace(
+                    observer_url='http://observer.example', errors={},
+                    ensure=lambda reg, hab: checks.append(reg)))
+                advance(target, lambda: len(checks) >= 5)
+                queued = target.vault.db.outbox.get((agree,))
+                assert queued.status == 'pending' and queued.attempts == 0
+        agreements.append((offer, copy, agree))
+
+    received = {}
+    for index in (0, 2, 1, *range(3, count)):
+        aid, child = copies[index], children[index]
+        hab = target.hby.habByPre(aid)
+        request = requests[aid]
+        offer, copy, agree = agreements[index]
+        if not source.hby.db.exns.get((agree,)):
+            deliver(target, source, agree)
+        signed = source.hby.db.exns.get((agree,))
+        assert signed.pre == aid and signed.sad['p'] == offer
+        if not received:
+            with pytest.raises(kering.ValidationError, match='authorized Offer'):
+                ipexing.issue_copy(source.vault, wrong, agree)
+            with monkeypatch.context() as missing:
+                missing.delitem(source.rgy.sitProofs, child.regk)
+                with pytest.raises(kering.MissingChainError, match='inclusion proof'):
+                    ipexing.issue_copy(source.vault, issuer, agree)
+            # Interrupt the master anchor after the issuer signs the Grant.
+            def offline(*args, **kwargs):
+                raise TimeoutError('Witness unavailable')
+
+            with monkeypatch.context() as wait:
+                wait.setattr(source.vault.ipex_outbox, 'receipt' if later else 'anchor', offline)
+                advance(source, lambda: source.vault.db.copy_authorizations.get((issuer.pre, aid)).error)
+            staged = source.vault.db.copy_authorizations.get((issuer.pre, aid))
+            pending = SerderKERI(raw=staged.grant.encode())
+            assert not source.vault.db.outbox.get((pending.said,))
+            assert not source.vault.db.issued.get((copy.said,))
+            if not later:
+                # An external issuer can send its signed Grant before the batch anchor.
+                _introduce(source, target)
+                _deliver_ipex(target.vault, staged.grant.encode())
+                assert target.hby.db.epse.get((pending.said,))
+                assert not target.hby.db.erpy.get((pending.said,))
+                assert not target.vault.db.accepted.get((copy.said,))
+                # Another Agree can arrive while the master still needs a witness.
+                deliver(target, source, agreements[2][2])
+                for _ in range(80):
+                    source.qtask.run()
+                sibling = source.vault.db.copy_authorizations.get((issuer.pre, copies[2]))
+                assert sibling.request == requests[copies[2]] and not sibling.error and not sibling.grant
+                source.vault.ipex_outbox.resume_issuance(source.hby.db.exns.get((request,)))
+        if not received and later:
+            tip = issuer.kever.sn
+            activity.refresh()
+            _wait_for(lambda: any(r['root'] == request and 'Resume issuance' in r['_actions']
+                                  for r in activity._rows))
+            row = next(r for r in activity._rows if r['root'] == request)
+            with monkeypatch.context() as wait:
+                wait.setattr(ipexing.PresentIpexDoer, 'publish', offline)
+                activity._on_row_action(row, 'Review')
+                advance(source, lambda: source.vault.db.copy_authorizations.get((issuer.pre, aid)).error)
+            binding = source.vault.db.presentations.get((pending.said, authority['rd']))
+            assert binding and not source.vault.db.outbox.get((pending.said,))
+            # A fresh observer check can become necessary just after the native parser saved the Grant.
+            with monkeypatch.context() as wait:
+                wait.setattr(source.vault, 'registry_evidence', SimpleNamespace(
+                    observer_url='http://observer.example', errors={}, published=lambda reg: True,
+                    ensure=lambda reg, hab: not source.vault.exc.complete(pending.said)))
+                activity._on_row_action(row, 'Review')
+                advance(source, lambda: source.vault.exc.complete(pending.said))
+                assert not source.vault.db.outbox.get((pending.said,))
+            advance(source, lambda: source.vault.db.outbox.get((pending.said,)))
+            # Only the linked Issuing Agent presentation needs a new KEL event.
+            assert issuer.kever.sn == tip + 1
+            assert source.vault.db.presentations.get((pending.said, authority['rd'])) == binding
+        grant = source.hby.db.exns.get((response(agree),))
+        if not received:
+            with pytest.raises(kering.ValidationError, match='live signed Agree'):
+                ipexing.issue_copy(source.vault, issuer, agree)
+            assert source.hby.db.erpy.get((agree,)).qb64 == grant.said
+        assert source.rgy.store.headEvent(child.regk).sn == 1
+        assert grant.sad['p'] == agree and grant.sad['a']['o'] == [copy.said]
+        if not received and not later:
+            # Only the issuer KEL advances. The holder gets no second Grant.
+            assert grant.said == pending.said
+            _introduce(source, target)
+        else:
+            deliver(source, target, grant.said)
+        advance(source, lambda: source.vault.db.issued.get((copy.said,)))
+        assert credentialing.credential(source.vault, copy.said)['status']['et'] == 'issued'
+        assert not source.vault.db.copy_authorizations.get((issuer.pre, aid)).error
+        if later:
+            registries.ingest(target.vault, authority['rd'], source.rgy.store.cloneTel(authority['rd']))
+        assert target.hby.db.epse.get((grant.said,))
+        assert not target.vault.db.accepted.get((copy.said,))
+        assert not target.vault.db.grant_keys.get((grant.said,))
+        salt = Noncer(raw=salter.stretch(size=16, path=f'BulkRegistrySalt.{index:x}.{child.regk}',
+                                         slow=False)).qb64
+        assert salt == sedi.registry_salt(salter, index, child.regk)
+        assert not target.hby.db.erpy.get((grant.said,))
+        if not received:
+            from datetime import timedelta
+            from keri.help import helping
+            target.close_vault()
+            target = parent.app = ipex_vaults('core-citizen')
+            hab = target.hby.habByPre(aid)
+            with monkeypatch.context() as wait:
+                future = helping.nowUTC() + timedelta(hours=6)
+                wait.setattr(helping, 'nowUTC', lambda: future)
+                target.vault.exc.processEscrow()
+            assert target.hby.db.epse.get((grant.said,))
+            assert not target.vault.db.accepted.get((copy.said,))
+        for _ in range(40):
+            target.qtask.run()
+        assert not target.vault.db.accepted.get((copy.said,))
+        assert not target.hby.db.erpy.get((grant.said,))
+        assert not target.rgy.store.seqEvent(child.regk, 1)
+        assert not target.vault.db.bulk.get((authorization,)).error
+        if len(received) in (0, 2):
+            pending = ReceivedCredentialsListPage(parent=parent)
+            pending.set_vault_name(target.hby.name)
+            table = pending.table.table
+            assert table.item(0, 2).text() == f'{len(received)} of {count} ready'
+            table.cellWidget(0, 0).click()
+            assert table.rowCount() == count + 1
+            for number, subject in enumerate(copies, 1):
+                assert table.item(number, 0).text().strip().split(' · ')[0] == f'Copy {number}'
+                if subject in received:
+                    assert table.item(number, 2).text() == 'Active'
+                else:
+                    assert table.item(number, 2).text() == 'Pending'
+                    assert table.cellWidget(number, 4) is None
+        history = source.rgy.store.cloneTel(child.regk)
+        with pytest.raises(kering.KeriError):
+            registries.ingest(target.vault, child.regk, history)
+        assert not target.hby.db.erpy.get((grant.said,))
+        if not received:
+            poll_copy(child, grant, history, drop_grant=True)
+        poll_copy(child, grant, history)
+        if not received:
+            first_copy = copy
+            target.vault.exc.processEscrow()
+            # A previously verified opening must not hide a wrong derivation at Admit.
+            with monkeypatch.context() as patch:
+                patch.setattr(sedi, 'registry_salt', lambda *_: Salter().qb64)
+                with pytest.raises(kering.ValidationError, match='authorized registry salt'):
+                    ipexing.admit(target.vault, hab, grant.said)
+            assert not target.hby.db.erpy.get((grant.said,))
+        advance(target, lambda: target.vault.db.accepted.get((copy.said,)))
+        reply = target.hby.db.exns.get((target.hby.db.erpy.get((grant.said,)).qb64,))
+        deliver(target, source, reply.said)
+        assert source.hby.db.erpy.get((grant.said,)).qb64 == reply.said
+        assert ipexing.admit(target.vault, hab, grant.said)[0].said == reply.said
+        received[aid] = child.regk
+        target.close_vault()
+        target = parent.app = ipex_vaults('core-citizen')
+        assert credentialing.credential(target.vault, said, received=True)['sad'] == primary
+        saved = credentialing.credential(target.vault, copy.said, received=True)
+        assert saved['sad'] == copy.sad and saved['status']['et'] == 'issued'
+        assert target.vault.db.bulk.get((authorization,)).registries == received
+    received = [received[aid] for aid in copies]
+    assert len(set(received)) == count
+    worker = registries.RegistryEvidenceDoer(target.vault)
+    worker.observer_url = 'https://observer.example'
+    list(worker._discover(set()))
+    for aid, reg, prd in zip(copies, received, prds, strict=True):
+        assert worker._requests[reg].pre == worker._requests[prd].pre == aid
+    assert all(credentialing.credential(target.vault, cid, received=True)['status']['et'] == 'issued'
+               for (cid,), _ in target.vault.db.accepted.getTopItemIter())
+    assert len(list(target.vault.db.accepted.getTopItemIter())) == count + 1
+
+    observe()
+    # Present one saved copy without introducing the primary or the other copy identifiers.
+    verifier = ipex_vaults('core-verifier')
+    recipient = verifier.hby.makeHab(name='verifier')
+    _introduce(verifier, target)
+    hab = target.hby.habByPre(copy.iseaid)
+    proof, atc = ipexing.grant(target.vault, hab, copy.said, recipient.pre)
+    ipexing.submit(target.vault, hab, proof, atc)
+    advance(target, lambda: target.vault.db.outbox.get((proof.said,)))
+    deliver(target, verifier, proof.said)
+    for reg in (copy.regid, copy.sad['a']['rd'], *(credentialing.credential(source.vault, s)['sad']['rd']
+                                                   for s in (agent_said, unit_said))):
+        registries.ingest(verifier.vault, reg, target.rgy.store.cloneTel(reg), sit_proofs=observer.rgy.sitProofs)
+    verifier.vault.exc.processEscrow()
+    ipexing.admit(verifier.vault, recipient, proof.said)
+    assert verifier.vault.db.accepted.get((copy.said,)).grant == proof.said
+    assert holder.pre not in verifier.hby.kevers
+    assert [aid for aid in copies if aid in verifier.hby.kevers] == [copy.iseaid]
+
+    page = ReceivedCredentialsListPage(parent=parent)
+    page.set_vault_name(target.hby.name)
+    row = next(row for row in page.table._static_data if row['SAID'] == said)
+    assert page.table.table.rowCount() == 1
+    assert row['Status'] == f'{count} copies available'
+    page.table.table.cellWidget(0, 0).click()
+    assert page.table.table.rowCount() == count + 1
+    assert page.table._current_page_data[-1]['SAID'] == copy.said
+    assert 'Unused' in page.table._current_page_data[1]['Credential']
+    assert 'Unused' not in page.table._current_page_data[-1]['Credential']
+
+    from locksmith.ui.vault.credentials.start import StartExchangeDialog
+    from locksmith.ui.vault.identifiers.list import IdentifierListPage
+    identifiers = IdentifierListPage(parent)
+    identifiers.set_vault_name(target.hby.name)
+    assert identifiers.table.total_items == 1
+    identifiers.show_copies.click()
+    assert identifiers.table.total_items == count + 1
+    target.vault.org.replace(recipient.pre, {'alias': 'Rental agency'})
+    target.vault.org.replace(issuer.pre, {'alias': 'State'})
+    share = StartExchangeDialog(target, parent, 'Offer', credential_said=said, received=True)
+    share.recipient.setCurrentIndex(share.recipient.combo_box.findData(recipient.pre))
+    assert share.selection.currentData() == copy.said and share.sender.currentData() == copies[-1]
+    share.recipient.setCurrentIndex(share.recipient.combo_box.findData(issuer.pre))
+    assert share.selection.currentData() == first_copy.said and share.sender.currentData() == copies[0]
+    share.selection.setCurrentIndex(share.selection.combo_box.findData(copy.said))
+    assert share.sender.currentData() == copies[-1] and not share.offer_explanation.isHidden()
+    share.close()
+    with pytest.raises(kering.ValidationError, match='identifier that holds'):
+        ipexing.grant(target.vault, target.hby.habByPre(holder.pre), copy.said, recipient.pre)
+
+    page._on_row_action(row, 'Additional copies…')
+    top_up = parent.findChildren(IssueCredentialDialog)[-1]
+    top_up._quantity.setCurrentIndex(1)
+    top_up.issue_button.click()
+    advance(target, lambda: hasattr(top_up, '_issued_said'))
+    batch = target.vault.db.bulk.get((top_up._issued_said,))
+    assert batch.index == count and batch.requested and len(batch.aids) == 8
+    assert set(batch.aids).isdisjoint(copies)
+    # Immediate mode still waits for the issuer's signed authorization receipt.
+    presentation = top_up._grant_dialog._pending_said
+    advance(target, lambda: target.vault.db.outbox.get((presentation,)))
+    deliver(target, source, presentation, query=True)
+    assert not target.vault.db.bulk.get((top_up._issued_said,)).pending[batch.aids[0]].request
+    auth = credentialing.credential(target.vault, top_up._issued_said)['sad']
+    for reg in (registry.regk, auth['rd'], *auth['a']['prds']):
+        registries.ingest(source.vault, reg, target.rgy.store.cloneTel(reg))
+    source.vault.exc.processEscrow()
+    _deliver_ipex(source.vault, b'')
+    admit, _ = ipexing.admit(source.vault, issuer, presentation, send=True)
+    deliver(source, target, admit.said)
+    advance(target, lambda: all(item.request for item in target.vault.db.bulk.get((top_up._issued_said,)).pending.values()))
+    top_requests = target.vault.db.bulk.get((top_up._issued_said,)).pending
+    request = top_requests[batch.aids[0]].request
+    deliver(target, source, request)
+    apply = source.hby.db.exns.get((request,))
+    assert apply.pre == batch.aids[0]
+    # An ordinary saved Admit did not authorize automatic issuance.
+    assert not source.vault.db.copy_authorizations.get((issuer.pre, apply.pre)).request
+    # Refuse changed disclosure terms or a different index even with identical personal fields.
+    next_child = registrar.makeRegistry(apply.pre, issuer.pre)
+    offered = sedi.core_copy(primary, sedi.bulk_salt(source.vault, top_up._issued_said),
+                             batch.index if later else 0, apply.pre, next_child.regk, apply.sad['a']['preg'])
+    bad, atc = native_ipexing.offer(issuer, 'Offer copy', offered, apply=apply, ax=[True],
+                                    artifacts=[SerderACDC(sad=credentialing.credential(source.vault, s)['sad'])
+                                               for s in (agent_said, unit_said)],
+                                    attrs={'preg': apply.sad['a']['preg']}, modifiers={'dp': [[]]} if later else apply.sad['q'])
+    _deliver_ipex(target.vault, bad.raw + atc)
+    advance(target, lambda: target.vault.db.bulk.get((top_up._issued_said,)).error)
+    assert not target.hby.db.erpy.get((bad.said,))
+    pending = target.vault.db.bulk.get((top_up._issued_said,)).pending
+    assert ('Unexpected terms' if later else 'does not match') in pending[apply.pre].error
+    assert all(not pending[aid].error for aid in batch.aids[1:])
+    page.set_vault_name(target.hby.name)
+    row = next(row for row in page.table._static_data if row['SAID'] == said)
+    page.table.table.cellWidget(0, 0).click()
+    assert page.table.table.item(count + 1, 2).text() == 'Paused'
+    resume = page.table.table.cellWidget(0, page.table.columns.index('Status'))
+    assert resume.text() == 'Resume copies' and pending[apply.pre].error in resume.toolTip()
+    resume.click()
+    assert not target.vault.db.bulk.get((top_up._issued_said,)).error
+    assert page.table.table.item(0, 2).text() == f'{count} of {count + 8} ready'
+    assert 'Stop copies' in row['_actions']
+    page._on_row_action(row, 'Stop copies')
+    page.findChild(QMessageBox).button(QMessageBox.StandardButton.Yes).click()
+    assert not target.vault.db.bulk.get((top_up._issued_said,)).active
+    assert page.table.table.rowCount() == count + 1  # Only the earlier copies remain.
+    assert target.vault.db.outbox.get((request,)).status == 'submitted'
+    for stopped in (presentation, request):
+        with pytest.raises(kering.ValidationError, match='stopped'):
+            ipexing.retry(target.vault, stopped)
+    assert not target.vault.db.outbox.get((top_requests[batch.aids[1]].request,))
+    assert sedi.next_index(target.vault, said) == count + 8
+    with pytest.raises(ValueError, match='No authorized copies'):
+        ipexing.request_copies(target.vault, top_up._issued_said)
+
+    # Exercise the issuing wallet's revocation action with its own retained proof.
+    from locksmith.ui.vault.credentials.issued.revoke import RevokeCredentialDialog
+
+    inventory = IssuedCredentialsListPage(state_parent)
+    inventory.set_vault_name(source.hby.name)
+    second = source.vault.db.copy_authorizations.get((issuer.pre, copies[1])).credential
+    assert all(row['SAID'] != second for row in inventory.table._current_page_data)
+    inventory.table.header.search_input.setText(copies[1])
+    original, *issued = inventory.table._current_page_data
+    assert original['SAID'] == said and len(issued) == count
+    row = issued[1]
+    assert row['SAID'] == second and row['Credential'].strip() == 'Copy 2'
+    assert 'Revoke' in row['_actions'] and 'Grant' not in row['_actions']
+    inventory._on_row_action(row, 'Revoke')
+    revoke = state_parent.findChild(RevokeCredentialDialog)
+    assert any('Copy 2' in label.text() and original['Recipient'] in label.text() for label in revoke.findChildren(QLabel))
+    revoke.revoke_button.click()
+    advance(source, lambda: credentialing.credential(source.vault, second)['status']['et'] == 'revoked')
+    assert not source.rgy.store.anchor(source.rgy.store.head(received[1]).qb64)
+    # A later batch revokes the last copy while the first remains issued.
+    _, revoked = registrar.issue(children[-1], copy, state='revoked', salt=salt, slow=False)
+    _, vacuous = registrar.vacate(children[0], salt=sedi.registry_salt(salter, 0, received[0]), slow=False)
+    list(source.vault.ipex_outbox.anchor_batch(registrar, master, [vacuous, revoked], source.vault.receiptor, {}))
+    observe()
+    _introduce(source, target)
+    for reg in (received[0], received[1], received[-1]):
+        registries.ingest(target.vault, reg, source.rgy.store.cloneTel(reg), sit_proofs=observer.rgy.sitProofs)
+    target.close_vault()
+    target = parent.app = ipex_vaults('core-citizen')
+    assert credentialing.credential(target.vault, first_copy.said, received=True)['status']['et'] == 'issued'
+    assert credentialing.credential(target.vault, second, received=True)['status']['et'] == 'revoked'
+    assert credentialing.credential(target.vault, copy.said, received=True)['status']['et'] == 'revoked'
+    assert sedi.copy_recipients(target.vault, copies)[copies[-1]] == {recipient.pre}
+    share = StartExchangeDialog(target, parent, 'Offer', credential_said=said, received=True)
+    assert share.selection.combo_box.findData(copy.said) == -1
+    assert share.selection.combo_box.findData(second) == -1
+    share.recipient.setCurrentIndex(share.recipient.combo_box.findData(issuer.pre))
+    assert share.selection.currentData() == first_copy.said
+    sent = []
+    share.submitted.connect(sent.append)
+    share.send_button.click()
+    assert sent, share.error.text()
+    offer = target.hby.db.exns.get((sent[0],))
+    assert offer.route == '/ipex/offer' and offer.pre == first_copy.iseaid and offer.sad['ri'] == issuer.pre
+    assert sedi.copy_recipients(target.vault, copies)[first_copy.iseaid] == {issuer.pre}
+    page = ReceivedCredentialsListPage(parent=parent)
+    page.set_vault_name(target.hby.name)
+    page.table.header.search_input.setText(first_copy.iseaid)
+    assert page.table.table.rowCount() == count + 1
+    page.table.table.cellWidget(0, 0).click()
+    assert page.table.table.rowCount() == 1
+    source.close_vault()
+    source = ipex_vaults('core-state')
+    assert credentialing.credential(source.vault, first_copy.said)['status']['et'] == 'issued'
+    assert credentialing.credential(source.vault, second)['status']['et'] == 'revoked'
 
 
 def test_issue_form_preserves_structured_attributes_and_schema_nonce(wallet, monkeypatch):
@@ -1596,7 +2230,8 @@ def test_inventory_keeps_page_during_updates_and_clamps_after_removal(qapp, monk
 
     vault = SimpleNamespace(hby=SimpleNamespace(habByPre=lambda pre: None),
                             org=SimpleNamespace(get=lambda pre: None), signals=DoerSignalBridge())
-    vault.db = SimpleNamespace(pending_issuances=SimpleNamespace(getTopItemIter=lambda: iter(())))
+    empty = SimpleNamespace(getTopItemIter=lambda: iter(()))
+    vault.db = SimpleNamespace(pending_issuances=empty, bulk=empty)
     titles = ['Other credential'] + [f'Demo {index}' for index in range(5)]
     credentials = [{'sad': {'d': f'credential-{index}', 'i': 'issuer'},
                     'schema': {'title': title}, 'status': {'et': 'authenticated'},
@@ -1719,6 +2354,7 @@ def test_wallet_tables_distinguish_issuee_and_grant_recipient(wallet, monkeypatc
     issued_rows = {row['SAID']: row for row in issued.table._static_data}
     expected = {acdc.said for acdc in credentials}
     assert set(received_rows) == {addressed.said}
+    assert 'Additional copies…' not in received_rows[addressed.said]['_actions']
     assert all('Offer' in row['_actions'] for row in received_rows.values())
     received.inventory.setCurrentIndex(1)
     verified_rows = {row['SAID']: row for row in received.table._static_data}
@@ -2971,7 +3607,7 @@ def test_request_creates_registry_without_manual_input_and_cancel_resumes(ipex_v
     issue.credential_created.connect(created.append)
     verified = [False]
     monkeypatch.setattr(app.vault, 'registry_evidence', SimpleNamespace(
-        ensure=lambda regk, hab: regk != registry or verified[0],
+        observer_url='http://observer.example', ensure=lambda regk, hab: regk != registry or verified[0],
         published=lambda regk: True, errors={}))
     registry_count = len(app.rgy.regs)
     issue._on_issue()
