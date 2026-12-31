@@ -78,6 +78,8 @@ class Vault(doing.DoDoer):
             reopen=True,
         )
 
+        registries.restore_inclusions(self)
+
         # Keyed namespace for plugin runtime state
         self.plugin_state: dict[str, any] = {}
 
@@ -152,9 +154,7 @@ class Vault(doing.DoDoer):
 
         # Load protocol handlers
         grouping.loadHandlers(exc=self.exc, mux=self.mux)
-        for verb in ('apply', 'offer', 'agree', 'grant', 'admit', 'spurn'):
-            self.exc.addHandler(ipexing.IpexHandler(f'/ipex/{verb}', hby, self.notifier, rgy,
-                                                  signals=self.signals))
+        self.auxiliary = ipexing.load_handlers(self)
         challenging.loadHandlers(db=self.hby.db, exc=self.exc, notifier=self.notifier)
 
         # KEL and credential verification
@@ -163,6 +163,9 @@ class Vault(doing.DoDoer):
                                   cues=self.cues, kramer=self.kramer, exc=self.exc)
         self.kramer.cues = self.kram_cues
         self.kvy.registerReplyRoutes(router=self.rvy.rtr)
+
+        # Admit uses the Habery's handler. Mailbox frames use the vault's processors.
+        self.auxiliary.registerRoutes(self.kvy, self.rvy.rtr)
 
         watchmen = Watchmen(hby=hby, tock=15.0)
         kva = KeyStateVarianceAuthority(hby=hby, notifier=self.notifier, cues=watchmen.cues)

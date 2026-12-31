@@ -96,6 +96,83 @@ class CredentialRequest:
 
 
 @dataclass
+class GrantKeys:
+    registry: str
+    stream: str
+    seed: str = ''
+    salt: str = ''
+
+
+@dataclass
+class CopyAuthorization:
+    authorization: str
+    credential: str = ''
+    primary: str = ''
+    index: int = 0
+    offer: str = ''
+    registry: str = ''
+    request: str = ''
+    error: str = ''
+    grant: str = ''
+
+
+@dataclass
+class RegistryInclusion:
+    master: str
+    updates: list[str]
+    path: str
+    blinder: str
+
+
+@dataclass
+class CopyRequest:
+    request: str = ''
+    offer: str = ''
+    registry: str = ''
+    agreement: str = ''
+    error: str = ''
+
+
+@dataclass
+class BulkIssuance:
+    primary: str
+    index: int
+    aids: list[str]
+    admit: str = ''
+    requested: bool = False
+    stopped: bool = False
+    pending: dict[str, CopyRequest] = field(default_factory=dict)
+    registries: dict[str, str] = field(default_factory=dict)
+
+    def __post_init__(self):
+        for aid in self.aids:
+            if aid not in self.registries and aid not in self.pending:
+                self.pending[aid] = CopyRequest()
+
+    @classmethod
+    def _der(cls, data):
+        """Read nested requests and resume vaults saved by the sequential wallet."""
+        if isinstance(data['registries'], list):
+            accepted = len(data['registries'])
+            data['registries'] = dict(zip(data['aids'], data['registries']))
+            data.pop('last_admit')
+            current = CopyRequest(**{key: data.pop(key) for key in ('request', 'offer', 'registry', 'agreement', 'error')})
+            if accepted < len(data['aids']):
+                data['pending'] = {data['aids'][accepted]: current}
+        else:
+            data['pending'] = {aid: CopyRequest(**item) for aid, item in data['pending'].items()}
+        return cls(**data)
+
+    @property
+    def active(self):
+        return not self.stopped and bool(self.pending)
+
+    @property
+    def error(self):
+        return next((item.error for item in self.pending.values() if item.error), '')
+
+
+@dataclass
 class AcceptedCredential:
     grant: str
     admit: str
@@ -109,6 +186,7 @@ class GrantReceipt:
     send: bool = False
     status: str = 'preparing'
     error: str = ''
+    issue_copies: bool = False
 
 
 @dataclass
@@ -198,7 +276,14 @@ class LocksmithBaser(dbing.LMDBer):
         self.issuers = subing.Suber(db=self, subkey='issuers.')
         self.issued = koming.Komer(db=self, subkey='issued.', klas=IssuedCredential)
         self.pending_issuances = koming.Komer(db=self, subkey='pendingIssuances.', klas=PendingIssuance)
+        self.grant_keys = koming.Komer(db=self, subkey='grantKeys.', klas=GrantKeys)
+        self.copy_authorizations = koming.Komer(db=self, subkey='copyAuth.', klas=CopyAuthorization)
+        # Preserve ordered assignments when the user deletes an inventory entry.
+        self.bulk = koming.Komer(db=self, subkey='bulk.', klas=BulkIssuance)
         self.accepted = koming.Komer(db=self, subkey='accepted.', klas=AcceptedCredential)
+        # Supplemental registry openings are separate from the signed Grant.
+        self.inclusions = koming.Komer(db=self, subkey='inclusions.', klas=RegistryInclusion)
+        self.openings = subing.StructSuber(db=self, subkey='openings.')
         self.receipts = koming.Komer(db=self, subkey='receipts.', klas=GrantReceipt)
         self.proofing = koming.Komer(db=self, subkey='proofing.', klas=ProofingSession)
         # Private creation intent: registry alias -> native inception, not an accepted registry.

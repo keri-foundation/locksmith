@@ -15,7 +15,7 @@ from keri.help import helping
 from keri.core import SerderACDC
 from keri.peer import exchanging
 
-from locksmith.core import credentialing, ipexing
+from locksmith.core import credentialing, ipexing, sedi
 from locksmith.core.habbing import list_eligible_local_identifiers
 from locksmith.ui.vault.credentials.schema.add import AddSchemaDialog
 from locksmith.ui.vault.shared.messaging import prepare_messaging
@@ -454,6 +454,8 @@ class CredentialActivityPage(BaseListPage):
                     actions = exchange['actions'] if tip and tip.sad['ri'] == pre else []
                     interrupted = [(keys, receipt) for keys, receipt in exchange['receipts']
                                    if keys[0] == pre and receipt.status != 'accepted']
+                    if exchange.get('issuing') and exchange['problem'] and not exchange.get('expired'):
+                        actions = ['Resume issuance']
                     if interrupted:
                         actions = ['Resume acceptance']
                     submission = exchange['submissions'].get(tip.said) if tip else None
@@ -487,7 +489,8 @@ class CredentialActivityPage(BaseListPage):
                                _tip=tip_said, _archived=archived, _interrupted=interrupted, _finished=finished, _origins=origins,
                                _inventory_said=inventory_said, _inventory_received=inventory_received,
                                _updated=sort_date, _opened=opened)
-                    row['_review'] = ('Resume acceptance' if interrupted else
+                    row['_review'] = ('Resume issuance' if actions == ['Resume issuance'] else
+                                      'Resume acceptance' if interrupted else
                                       {'Apply': 'Review request', 'Offer': 'Review offer',
                                        'Agree': 'Send credential', 'Grant': 'Review credential'}.get(row['Status'], 'Review'))
                     row['_outcome'] = self._outcome(row)
@@ -568,6 +571,8 @@ class CredentialActivityPage(BaseListPage):
             return 'Start a new request or offer.'
         if row['problem']:
             return row['problem']
+        if row.get('issuing'):
+            return 'Preparing the authorized copy.'
         if record and local and record.status != 'submitted':
             label = {'pending': 'Queued', 'sending': 'Sending', 'failed': 'Send failed',
                      'blocked': 'Sending blocked'}.get(record.status, record.status)
@@ -677,9 +682,9 @@ class CredentialActivityPage(BaseListPage):
         exn = self.vault.hby.db.exns.get((said,)) if said and self._current_vault() else None
         self.retry_button.setText('Retry sending' if record else 'Send acknowledgment'
                                   if exn and exn.route == '/ipex/admit' else 'Send saved message')
-        incomplete = any(receipt.status != 'accepted' and receipt.admit == said
-                         for row in self._rows if row['_key'] == self._selected
-                         for _, receipt in row['receipts'])
+        incomplete = any((row.get('issuing') and row['_tip'] == said)
+                         or any(receipt.status != 'accepted' and receipt.admit == said for _, receipt in row['receipts'])
+                         for row in self._rows if row['_key'] == self._selected)
         self.retry_button.setEnabled(bool(said and self._current_vault() and not incomplete
                                           and (record is None or record.status in ('pending', 'failed', 'blocked'))))
 
@@ -751,7 +756,31 @@ class CredentialActivityPage(BaseListPage):
         if self._response_dialog is not None:
             self._response_dialog.close()
             self._response_dialog.deleteLater()
-        if action in ('Admit', 'Resume acceptance'):
+            self._response_dialog = None
+        if action == 'Resume issuance':
+            from locksmith.core.signals import DoerSignalBridge
+            from locksmith.ui.vault.identifiers.authenticate import WitnessAuthenticationDialog
+
+            request = row['messages'][0]
+            hab = self.vault.hby.habByPre(request.sad['ri'])
+            estate = hab.kever.lastEst.d
+
+            def resume(data):
+                if self._current_vault() and self.vault is row['_vault'] and hab.kever.lastEst.d == estate:
+                    try:
+                        self.vault.ipex_outbox.resume_issuance(request, data['codes'])
+                    except ValueError as ex:
+                        self.summary.setText(str(ex))
+                    self.refresh()
+
+            if not hab.kever.wits:
+                resume({'codes': []})
+                return
+            bridge = DoerSignalBridge()
+            bridge.auth_codes_entered.connect(resume)
+            self._response_dialog = WitnessAuthenticationDialog(
+                self.app, hab, list(hab.kever.wits), auth_only=True, signals=bridge, parent=self)
+        elif action in ('Admit', 'Resume acceptance'):
             said = row['_interrupted'][0][0][1] if row['_interrupted'] else row['messages'][-1].said
             self._response_dialog = AcceptGrantDialog(self.app, self, said, save=False)
         else:
@@ -970,11 +999,13 @@ class ExchangeResponseDialog(LocksmithDialog):
     def _credential_choices(self, tip, requested, choose_default):
         matches = []
         names = cache(self.page._name)
+        addressed_copy = tip.sad['ri'] in sedi.copy_aids(self.vault)
         saids = credentialing.credential_saids(self.vault)
         for index, said in enumerate(saids):
             if self.vault.db.issued.get((said,)) or self.vault.db.accepted.get((said,)):
                 view = credentialing.credential(self.vault, said)
                 if (view['status']['et'] in ('issued', 'authenticated')
+                        and (view['subject'] == tip.sad['ri'] if addressed_copy else not sedi.is_copy(view['sad']))
                         and (not requested or view['schema'].get('$id') == requested)):
                     self._credentials[said] = view['sad']
                     self.credential.addItem(f"{credential_name(view['schema'])} · {names(view['recipient'])} · {said[:8]}…", said)
@@ -1296,7 +1327,7 @@ class ExchangeResponseDialog(LocksmithDialog):
                 self.finished.connect(self._disconnect_presentation)
 
         except Exception as error:
-            if self.action in ('Offer', 'Grant') and isinstance(error, credentialing.RegistryCheckPending):
+            if isinstance(error, credentialing.RegistryCheckPending):
                 self.clear_error(resize_dialog=False)
                 self.registry_wait.wait(error)
                 return

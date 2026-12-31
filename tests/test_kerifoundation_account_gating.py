@@ -41,6 +41,7 @@ class FakeHby:
 class FakeVault:
     def __init__(self, name="test-vault"):
         self.hby = FakeHby(name=name)
+        self.db = SimpleNamespace(bulk=SimpleNamespace(getTopItemIter=lambda: iter(())))
         self.signals = DoerSignalBridge()
 
 

@@ -12,10 +12,9 @@ from keri import help
 from keri.core import SerderACDC
 
 from locksmith.ui import colors
-from locksmith.core import credentialing
+from locksmith.core import credentialing, sedi
 from locksmith.ui.vault.credentials.presentation import credential_name, identifier_name, date_label, status_label
-from locksmith.ui.toolkit.tables import PaginatedTableWidget
-from locksmith.ui.vault.credentials.inventory import CredentialInventoryPage
+from locksmith.ui.vault.credentials.inventory import CredentialInventoryPage, CredentialTable
 from locksmith.ui.vault.credentials.issued.delete import DeleteIssuedCredentialDialog
 from locksmith.ui.vault.credentials.issued.grant import GrantCredentialDialog
 from locksmith.ui.vault.credentials.issued.issue import IssueCredentialDialog
@@ -37,6 +36,8 @@ class IssuedCredentialsListPage(CredentialInventoryPage):
     """
 
     inventory_events = {
+        ('Ipex', 'accepted'),
+        ('Ipex', 'bulk_authorized'),
         ('IssueCredentialDoer', 'credential_issued'),
         ('IssueCredentialDoer', 'credential_issuance_failed'),
         ('RevokeCredentialDoer', 'credential_revoked'),
@@ -69,7 +70,7 @@ class IssuedCredentialsListPage(CredentialInventoryPage):
 
         # Create table widget
         self.icon_path = ":/assets/material-icons/out-badge.svg"
-        self.table = PaginatedTableWidget(
+        self.table = CredentialTable(
             columns=["Credential", "Recipient", "Status", "Created", "Actions"],
             column_widths={"Credential": 220, "Status": 110, "Created": 165, "Actions": 50},
             title="Issued Credentials",
@@ -108,7 +109,8 @@ class IssuedCredentialsListPage(CredentialInventoryPage):
         This method is called after a vault is opened and hby is available.
         """
         try:
-            issued_credentials_data = []
+            rows = {}
+            copies = []
             creds = credentialing.credentials(self.app.vault, received=False)
 
             pending = {}
@@ -126,8 +128,12 @@ class IssuedCredentialsListPage(CredentialInventoryPage):
                 status_text = status_label(status)
                 recipient_name = identifier_name(self.app.vault, credential['recipient'])
                 actions = ["View"]
-                if status.get('et') in ('issued', 'authenticated'):
-                    actions += ["Offer", "Grant"]
+                if status.get('et') in ('issued', 'authenticated') and not sedi.is_copy(sad):
+                    batch = self.app.vault.db.bulk.get((sad['d'],)) if sad.get('s') == sedi.BULK_AUTH else None
+                    if not batch:
+                        actions += ["Offer", "Grant"]
+                    elif not batch.admit and not batch.stopped:
+                        actions.append("Grant")
                 actions.append("View exchange history")
                 # Keep access to the existing retry path for a pending registry update.
                 if sad.get('rd') and status.get('et') in ('issued', 'pending'):
@@ -145,11 +151,23 @@ class IssuedCredentialsListPage(CredentialInventoryPage):
                 if sad['d'] in pending:
                     cred_dict['_pending_issuance'] = pending[sad['d']]
                     cred_dict['_actions'] = ['Resume issuance']
-                issued_credentials_data.append(cred_dict)
+                rows[sad['d']] = cred_dict
+                if sedi.is_copy(sad):
+                    aid = credential['recipient']
+                    assignment = self.app.vault.db.copy_authorizations.get((sad['i'], aid))
+                    if (assignment and assignment.credential == sad['d']
+                            and assignment.registry == sad.get('rd')):
+                        cred_dict['Recipient_tooltip'] = aid
+                        copies.append((assignment.primary, assignment.index + 1, cred_dict))
+
+            for primary, number, child in copies:
+                if original := rows.get(primary):
+                    child['Credential'] = f'    Copy {number}'
+                    child['_copy_label'] = f"Copy {number} of {original['Credential']} for {original['Recipient']}"
 
             self._watch_signers(creds)
-            self.table.set_static_data(issued_credentials_data, reset_page=reset_page)
-            logger.info(f"Loaded {len(issued_credentials_data)} issued credentials")
+            self.table.set_credentials(rows, copies, reset_page=reset_page)
+            logger.info(f"Loaded {len(rows)} issued credentials")
         except Exception as e:
             logger.exception(f"Error loading issued credentials data: {e}")
             self.table.set_static_data([])
@@ -207,12 +225,13 @@ class IssuedCredentialsListPage(CredentialInventoryPage):
             except Exception as e:
                 logger.exception(f"Error opening grant dialog: {e}")
         elif action == "Revoke":
-            dialog = RevokeCredentialDialog(self.app, credential_said, credential_schema, parent=self.parent)
+            dialog = RevokeCredentialDialog(self.app, credential_said, credential_schema, parent=self.parent,
+                                            copy_label=row_data.get('_copy_label'))
             dialog.open()
         elif action == "Delete":
             # Open delete confirmation dialog
             dialog = DeleteIssuedCredentialDialog(
-                schema_name=credential_schema,
+                schema_name=row_data.get('_copy_label', credential_schema),
                 said=credential_said,
                 icon_path=self.icon_path,
                 app=self.app,

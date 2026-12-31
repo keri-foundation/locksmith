@@ -666,14 +666,14 @@ def test_declined_grant_reimport_stays_terminal_after_reopen(ipex_vaults):
     assert exchange['receipts'] == []
 
 
-@pytest.mark.parametrize('boundary', ['before_inventory', 'submission_write_failure',
+@pytest.mark.parametrize('boundary', ['before_inventory', 'before_outbox', 'submission_write_failure',
                                       'claim_write_failure', 'inventory_write_failure', 'receipt_write_failure'])
 def test_acceptance_recovers_original_admit_after_interruption(
         ipex_vaults, ipex_mailbox, monkeypatch, boundary):
     from keri.peer import exchanging
 
     sender, receiver, issuer, holder, credential, grant = _verified_grant(ipex_vaults, anchored=True)
-    if boundary == 'before_inventory':
+    if boundary in ('before_inventory', 'before_outbox'):
         class Interrupted(BaseException):
             pass
 
@@ -681,7 +681,8 @@ def test_acceptance_recovers_original_admit_after_interruption(
             raise Interrupted()
 
         with monkeypatch.context() as patch:
-            patch.setattr(receiver.vault.db.accepted, 'put', interrupted_put)
+            table = receiver.vault.db.outbox if boundary == 'before_outbox' else receiver.vault.db.accepted
+            patch.setattr(table, 'put', interrupted_put)
             with pytest.raises(Interrupted):
                 ipexing.admit(receiver.vault, holder, grant.said, send=True)
         admit_said = receiver.hby.db.erpy.get((grant.said,)).qb64
@@ -741,9 +742,23 @@ def test_acceptance_recovers_original_admit_after_interruption(
 
     stream = exchanging.serializeMessage(receiver.hby, admit.said)
     pre, sn = holder.pre, holder.kever.sn
+    refresh = boundary == 'before_outbox'
+    if refresh:
+        receiver.hby.cf.put({'registries': {'observer': 'http://observer.example'}})
     receiver.close_vault()
-    receiver = ipex_vaults('receipt-receiver')
+    receiver = ipex_vaults('receipt-receiver', registry_services=refresh)
     holder = receiver.hby.habByPre(pre)
+    if refresh:
+        receipt = receiver.vault.db.receipts.get((pre, grant.said))
+        assert receipt.status == 'preparing' and receipt.admit == admit.said
+        assert not receiver.vault.db.accepted.get((credential.said,))
+        assert not receiver.vault.db.outbox.get((admit.said,))
+        receiver.hby.cf.put({})
+        monkeypatch.setattr(receiver.vault.registry_evidence, 'ensure', lambda regk, hab: True)
+        for _ in range(128):
+            receiver.qtask.run()
+            if receiver.vault.db.accepted.get((credential.said,)):
+                break
     receipt = receiver.vault.db.receipts.get((pre, grant.said))
     assert receipt.status == 'accepted' and receipt.admit == admit.said
     assert receipt.send

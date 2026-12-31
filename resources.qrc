@@ -137,6 +137,7 @@
         <file>assets/schemas/sedi/residence.json</file>
         <file>assets/schemas/sedi/facial-image-proof.json</file>
         <file>assets/schemas/sedi/core-identity.json</file>
+        <file>assets/schemas/sedi/bulk-issue-auth.json</file>
         <file>assets/schemas/sedi/aid-replacement.json</file>
         <file>assets/schemas/sedi/age.json</file>
     </qresource>

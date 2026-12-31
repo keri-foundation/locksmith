@@ -493,13 +493,17 @@ def ipex_vaults(monkeypatch, tmp_path, mailbox_routes):
         app.close_vault()
 
 
-def _deliver_ipex(vault, stream):
+def _deliver_ipex(vault, stream, *, deferred=False):
     """Feed one complete mailbox frame through the actual mailbox doer."""
-    vault.mbx.messages.append((bytearray(stream), None))
+    if stream:
+        vault.mbx.messages.append((bytearray(stream), None))
     gen = vault.mbx.msgDo(tymth=lambda: 0.0)
     try:
         for _ in range(1024):
-            next(gen)
+            delay = next(gen)
+            if deferred and delay:
+                assert list(vault.db.inbox.getTopItemIter())
+                return
             if not vault.mbx.messages and not list(vault.db.inbox.getTopItemIter()):
                 return
         pytest.fail('Mailbox processing did not drain queued and retained frames after 1024 advances')
@@ -595,7 +599,8 @@ def ipex_mailbox(monkeypatch):
         doist = doing.Doist(doers=[http.ServerDoer(server=server)], tock=0.03125)
         doist.enter()
 
-        def forward(sender, receiver, hab, exn, stream, queued=False, outcome='transport_submitted'):
+        def forward(sender, receiver, hab, exn, stream, queued=False, outcome='transport_submitted',
+                    *, query=False, timeout=5):
             from locksmith.core.remoting import identifier_introduction
             recipient = receiver.hby.habByPre(exn.sad['ri'])
             _deliver_ipex(sender.vault, identifier_introduction(recipient))
@@ -612,7 +617,7 @@ def ipex_mailbox(monkeypatch):
                 if not queued:
                     submit(sender.vault, hab, exn, stream[exn.size:])
                 try:
-                    deadline = monotonic() + 5
+                    deadline = monotonic() + timeout
                     while not any(kind == outcome for kind, _ in events) and monotonic() < deadline:
                         doist.recur()
                         sender.qtask.run()
@@ -631,8 +636,13 @@ def ipex_mailbox(monkeypatch):
                 item, = parsing.Parser(version=kering.Vrsn_2_0).parse(
                     ims=bytearray(message), processive=False)
                 carried.append(item.serder)
-                _deliver_ipex(receiver.vault, message)
-            assert carried[-1].raw == exn.raw
+                _deliver_ipex(receiver.vault, message, deferred=query and item.serder.ilk == 'qry')
+            if query:
+                assert carried[-2].raw == exn.raw
+                assert carried[-1].route == '/ipex/dhke' and carried[-1].ilk == 'qry'
+                carried.pop()
+            else:
+                assert carried[-1].raw == exn.raw
             assert all(item.ilk in ('icp', 'rot', 'ixn', 'dip', 'drt', 'rpy')
                        for item in carried[:-1])
             assert receiver.hby.db.ends.get((hab.pre, kering.Roles.mailbox, hab.pre)).allowed

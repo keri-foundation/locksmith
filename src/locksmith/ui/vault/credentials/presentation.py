@@ -20,6 +20,17 @@ def credential_name(schema):
     return (schema.get('title') or 'Credential').removesuffix(' Schema')
 
 
+def copy_notice():
+    note = QLabel('Each copy uses a separate identifier. The issuer can link them to you.\n'
+                  'Your original and linked evidence are shared now. Authorization lasts 7 days.')
+    note.setWordWrap(True)
+    return note
+
+
+def copy_usage(vault, copy):
+    return ', '.join(sorted(identifier_name(vault, peer) for peer in copy.recipients)) or 'Unused'
+
+
 def show_delegations(layout, vault, origin, nests):
     sources = sedi.grant_delegations(vault, origin, nests)
     if sources is None:

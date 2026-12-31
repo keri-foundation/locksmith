@@ -3,6 +3,7 @@
 from collections import deque
 from collections.abc import Mapping
 from contextlib import closing
+from datetime import timedelta
 from itertools import islice
 from time import monotonic
 import random
@@ -11,27 +12,52 @@ import uuid
 from hio.base import doing
 from hio.core.http import httping
 from keri import help, kering
-from keri.acdc import Registrar, evaluating, ipexing, regeventing
+from keri.acdc import Registrar, auxing, evaluating, ipexing, regeventing
 from keri.app import agenting, forwarding
 from keri.app.habbing import GroupHab
-from keri.core import Aggor, Compactor, Saider, SealEvent, SerderACDC, SerderKERI, parsing
+from keri.core import Aggor, Blinder, BlindState, Compactor, Saider, SealEvent, SerderACDC, SerderKERI, parsing
 from keri.help import helping
 from keri.peer import exchanging
 
-from locksmith.core import credentialing
+from locksmith.core import credentialing, sedi
 from locksmith.core.messaging import delivery_route, receiving_ready
 from locksmith.core.receipting import LocksmithReceiptor
-from locksmith.db.basing import AcceptedCredential, CredentialRequest, GrantReceipt, IpexSubmission, PresentationProof
+from locksmith.db.basing import (AcceptedCredential, CopyAuthorization, CredentialRequest, GrantReceipt,
+                                   IpexSubmission, IssuedCredential, PresentationProof)
 
 logger = help.ogler.getLogger(__name__)
+
+
+def load_handlers(vault):
+    """Keep wallet policy on the six IPEX routes and use native auxiliary rounds."""
+    auxiliary = sedi.AuxiliaryHandler(vault)
+    auxiliary.registerRoutes(vault.hby.kvy, vault.hby.rvy.rtr)
+    auxiliary.exc = vault.exc
+    auxiliary.grantProofTimeout = vault.exc.delta
+    for verb in ('apply', 'offer', 'agree', 'grant', 'admit', 'spurn'):
+        handler = IpexHandler(f'/ipex/{verb}', vault)
+        if verb == 'grant':
+            handler.auxiliary = auxiliary
+        vault.exc.addHandler(handler)
+    return auxiliary
+
+
+def _managed_copy(wallet, message):
+    if message.route in ('/ipex/offer', '/ipex/grant') and message.sad.get('x'):
+        for _, batch in wallet.bulk.getTopItemIter():
+            item = batch.pending.get(message.sad['ri'])
+            if batch.active and item and item.request == message.sad['x']:
+                return item
+    return None
 
 
 class IpexHandler(ipexing.IpexHandler):
     """Apply the wallet's endpoint and incoming-notification policy."""
 
-    def __init__(self, *args, signals=None, **kwa):
-        super().__init__(*args, **kwa)
-        self.signals = signals
+    def __init__(self, route, vault):
+        super().__init__(route, vault.hby, vault.notifier, vault.rgy)
+        self.wallet = vault.db
+        self.signals = vault.signals
 
     def verify(self, serder, attachments=None, nests=None, sscs=None, evidence=None):
         if serder.pvrsn.major != 2 or not ({serder.pre, serder.ked.get('ri')} & self.hby.prefixes):
@@ -54,6 +80,12 @@ class IpexHandler(ipexing.IpexHandler):
         try:
             return super().verify(serder, attachments=attachments, nests=nests,
                                   sscs=sscs, evidence=evidence)
+        except ipexing.MissingIssuerRegistryProofError:
+            # A bulk anchor can arrive long after the transport's proof timeout.
+            if deadline := self._copy_deadline(serder):
+                pending = self.auxiliary.grants[serder.said]
+                self.auxiliary.grants[serder.said] = pending._replace(deadline=deadline)
+            raise
         except kering.MissingSchemaError as ex:
             if serder.route in ('/ipex/offer', '/ipex/grant') and serder.sad.get('ri') in self.hby.prefixes:
                 said = ex.args[0]
@@ -62,11 +94,67 @@ class IpexHandler(ipexing.IpexHandler):
             # Keripy retains the exchange and retries all checks through its normal escrow.
             raise
 
+    def _copy_deadline(self, grant):
+        if grant and grant.route == '/ipex/grant' and (item := _managed_copy(self.wallet, grant)):
+            if item.agreement and SerderKERI(raw=item.agreement.encode()).said == grant.sad.get('p'):
+                request = self.hby.db.exns.get((item.request,))
+                policy = self.hby.db.kramCTYP.get('~')
+                if request and policy:
+                    return helping.fromIso8601(request.stamp) + timedelta(milliseconds=policy.xl)
+        return None
+
+    def proofEscrowExpired(self, said, *, now):
+        # The native pending context is in memory. Rebuild its bound on reopen.
+        if self.auxiliary and said not in self.auxiliary.grants:
+            if deadline := self._copy_deadline(self.hby.db.epse.get((said,))):
+                return now > deadline
+        return super().proofEscrowExpired(said, now=now)
+
     def handle(self, serder, attachments=None, nests=None, sscs=None):
-        if serder.pre not in self.hby.prefixes:
+        if self.auxiliary is not None:
+            # retryGrant discards supplemental proofs when this call returns.
+            for proof in self.auxiliary.issuerBlinders(serder, store=self.rgy.store):
+                self.wallet.openings.put((serder.said, proof.said), proof.data)
+        if serder.pre not in self.hby.prefixes and not _managed_copy(self.wallet, serder):
+            if serder.route == '/ipex/apply':
+                self._queue_copy(serder)
+            elif serder.route == '/ipex/admit':
+                grant = self.hby.db.exns.get((serder.sad['p'],))
+                for said in grant.sad['a'].get('o', []):
+                    if (batch := self.wallet.bulk.get((said,))) and not batch.admit:
+                        batch.admit = serder.said
+                        self.wallet.bulk.pin((said,), batch)
+                        self.signals.emit_doer_event('Ipex', 'bulk_authorized', {'said': said})
             super().handle(serder, attachments=attachments, nests=nests, sscs=sscs)
-        if self.signals is not None:
-            self.signals.emit_doer_event('Ipex', 'saved', {'said': serder.said})
+        elif self.auxiliary is not None:
+            self.auxiliary.grants.pop(serder.said, None)
+        elif serder.route in ('/ipex/admit', '/ipex/spurn'):
+            prior = self.hby.db.exns.get((serder.ked['p'],))
+            if prior is not None and prior.route == '/ipex/grant':
+                auxing.clearAuxiliary(self.hby, prior)
+        self.signals.emit_doer_event('Ipex', 'saved', {'said': serder.said})
+
+    def _queue_copy(self, request):
+        """Reserve a signed Apply only when it matches the issuer's prior consent."""
+        key = request.sad['ri'], request.pre
+        copy = self.wallet.copy_authorizations.get(key)
+        if not copy or copy.request or copy.offer:
+            return
+        accepted = self.wallet.accepted.get((copy.authorization,))
+        receipt = accepted and self.wallet.receipts.get((key[0], accepted.grant))
+        if not receipt or receipt.status != 'accepted' or not receipt.issue_copies:
+            return
+        nodes = {n.serder.said: n.serder.sad for n in exchanging.loadParsedNestedSubstreams(self.hby, accepted.grant)}
+        attrs = nodes.pop(copy.authorization)['a']
+        position = copy.index - int(attrs['index'], 16)
+        expected = {'m': request.sad['a'].get('m'), 'ax': [True]}
+        if 'prds' in attrs:
+            expected['preg'] = attrs['prds'][position]
+        plan = _issuance_plan(_disclosure_plan(copy.primary, nodes))
+        if (attrs['aids'][position] == request.pre and request.sad['a'] == expected
+                and request.sad['q'] == {'dp': plan}):
+            copy.request = request.said
+            self.wallet.copy_authorizations.pin(key, copy)
 
 
 class MissingRouteError(kering.ConfigurationError):
@@ -109,6 +197,15 @@ def _require_vault(vault, hab=None):
         raise ValueError('The identifier does not belong to this vault')
 
 
+def _check_recipient(origin, sender, recipient):
+    if sedi.schema_id(origin) == sedi.BULK_AUTH:
+        if not issuer_delivery(sender, recipient, origin):
+            raise kering.ValidationError('Only send a bulk authorization to its named issuing agent.')
+        sedi.check_authorization(origin)
+    elif sedi.is_copy(origin.sad) and sender == origin.israid:
+        raise kering.ValidationError('Use the authorized issuer exchange for this copy.')
+
+
 def _validate_outgoing_grant(vault, hab, grant):
     """Recheck retained proofs before a new or retried disclosure leaves the wallet."""
     for (_, regk), proof in vault.db.presentations.getTopItemIter(keys=(grant.said,)):
@@ -117,6 +214,13 @@ def _validate_outgoing_grant(vault, hab, grant):
         if head is None or head.qb64 != proof.update:
             raise kering.ValidationError('The presentation registry binding changed. Start a new presentation.')
     for nest in exchanging.loadParsedNestedSubstreams(vault.hby, grant.said):
+        if nest.serder.said == grant.sad['a']['o'][0]:
+            if sedi.is_copy(nest.serder.sad) and nest.serder.israid == hab.pre:
+                _verify_copy_state(vault, grant, nest.serder)
+                assignment = vault.db.copy_authorizations.get((hab.pre, grant.sad['ri']))
+                _active_authorization(vault, assignment.authorization, hab)
+                continue
+            _check_recipient(nest.serder, hab.pre, grant.sad['ri'])
         credentialing.require_registry_evidence(vault, nest.serder, hab)
         state = credentialing.authentication(vault, nest)
         if state['et'] not in ('issued', 'authenticated'):
@@ -175,10 +279,20 @@ def presentation_registries(vault, sender, recipient, origin, nodes):
     return registries
 
 
-def _check_presentation_reuse(vault, said, registries):
+class PresentationBusy(ValueError):
+    """Another live Grant still needs the same presentation binding."""
+
+
+def _check_presentation_reuse(vault, serder, registries):
     """Keep a Grant verifiable until its recipient replies or its exchange expires."""
-    if next(vault.db.presentations.getTopItemIter(keys=(said,)), None):
-        raise ValueError('This presentation was already prepared; inspect its registry state before trying again')
+    # Interrupted copy Grants own their saved bindings even before parsing completes.
+    for _, assigned in vault.db.copy_authorizations.getTopItemIter():
+        if not assigned.grant:
+            continue
+        pending = SerderKERI(raw=assigned.grant.encode())
+        if (pending.said != serder.said and not expiry_error(vault, pending)
+                and any(vault.db.presentations.get((pending.said, regk)) for regk in registries)):
+            raise PresentationBusy('Resume the earlier issuance in Activity to release this registry.')
     heads = {head.qb64 for regk in registries if (head := vault.rgy.store.head(regk))}
     handler = vault.exc.routes['/ipex/grant']
     for (previous, _), proof in vault.db.presentations.getTopItemIter():
@@ -196,12 +310,18 @@ def _check_presentation_reuse(vault, said, registries):
                 continue
         reply = handler.response(grant)
         if reply is None or reply.route not in ('/ipex/admit', '/ipex/spurn'):
-            raise ValueError(f'Presentation registry is waiting for a reply to Grant {previous}. '
-                             'Check its delivery in Credentials → Activity.')
+            raise PresentationBusy(f'Presentation registry is waiting for a reply to Grant {previous}. '
+                                   'Check its delivery in Credentials → Activity.')
 
 
 def submit(vault, hab, serder, attachment, *, codes=None):
     """Retain a signed message and authorize its delivery by the vault worker."""
+    _queue(vault, hab, serder, attachment, codes=codes)
+    return serder.said
+
+
+def _queue(vault, hab, serder, attachment, *, codes):
+    """Return the presentation worker if a registry binding must finish first."""
     _require_vault(vault, hab)
     if serder.pre != hab.pre or serder.pvrsn.major != 2:
         raise ValueError('IPEX must be signed by this vault')
@@ -220,16 +340,16 @@ def submit(vault, hab, serder, attachment, *, codes=None):
                 if not isinstance(doer, PresentIpexDoer) or doer.done:
                     continue
                 if doer.serder.said == serder.said:
-                    return serder.said
+                    return doer
                 if registries.keys() & doer.registries.keys():
-                    raise ValueError('Another presentation is being prepared with this registry')
-            _check_presentation_reuse(vault, serder.said, registries)
-            vault.extend([PresentIpexDoer(vault, hab, parsed, registries, codes=codes)])
-            return serder.said
+                    raise PresentationBusy('Another presentation is being prepared with this registry')
+            _check_presentation_reuse(vault, serder, registries)
+            doer = PresentIpexDoer(vault, hab, parsed, registries, codes=codes)
+            vault.extend([doer])
+            return doer
     prepare(vault, hab, serder, attachment)
     if vault.db.outbox.put((serder.said,), IpexSubmission()):
         vault.signals.emit_doer_event('Ipex', 'queued', {'said': serder.said})
-    return serder.said
 
 
 def retry(vault, said):
@@ -250,16 +370,9 @@ def retry(vault, said):
 
 def grant_evidence(vault, grant_said):
     """Load the origin and disclosed nodes from the same verified Grant."""
-    exn = vault.hby.db.exns.get(keys=(grant_said,))
-    if exn is None or exn.route != '/ipex/grant' or exn.pvrsn.major != 2:
-        raise kering.ValidationError('Verified native grant not found')
-    exchanging.verify(vault.hby, exn)
-    origin = exn.sad['a']['o'][0]
-    nests = exchanging.loadParsedNestedSubstreams(vault.hby, grant_said)
-    for nest in nests:
-        if nest.serder.said == origin:
-            return nest.serder, nests
-    raise kering.ValidationError('Grant origin evidence is missing')
+    grant, origin, nodes = credentialing.grant_nodes(vault, grant_said)
+    credentialing.add_openings(vault, grant, nodes)
+    return origin.serder, nodes
 
 
 def grant_credential(vault, grant_said):
@@ -297,6 +410,8 @@ def _credential_evidence(vault, credential_said, hab=None):
     if view['status']['et'] not in ('issued', 'authenticated'):
         raise kering.ValidationError('Credential does not have a verified issued state or issuer authentication')
     if hab is not None:
+        if sedi.is_copy(view['sad']) and view['held'] and hab.pre != view['subject']:
+            raise kering.ValidationError('Use the identifier that holds this copy.')
         credentialing.require_registry_evidence(vault, SerderACDC(sad=view['sad']), hab)
     artifacts = dict(view['artifacts'])
     # Received credentials already retain the native Grant's complete evidence.
@@ -321,6 +436,8 @@ def _credential_evidence(vault, credential_said, hab=None):
         parsed = parsing.Parser().parse(ims=ims, processive=False, version=kering.Vrsn_2_0)
         if len(parsed) != 1 or ims or not isinstance(parsed[0].serder, SerderACDC):
             raise kering.ValidationError('Invalid retained credential evidence')
+        if sedi.schema_id(parsed[0].serder) == sedi.BULK_AUTH:
+            raise kering.ValidationError('A bulk authorization cannot be shared as linked evidence.')
         if hab is not None:
             credentialing.require_registry_evidence(vault, parsed[0].serder, hab)
         state = credentialing.authentication(vault, parsed[0])
@@ -333,21 +450,31 @@ def _credential_evidence(vault, credential_said, hab=None):
 def _offer_disclosure(sender, recipient, credential_said, plan, nodes):
     """Expand an issuance Offer without carrying the Grant's proof attachments."""
     origin = SerderACDC(sad=nodes[credential_said])
+    _check_recipient(origin, sender, recipient)
     if not issuer_delivery(sender, recipient, origin):
         return origin, None, plan
+    return _issuance_disclosure(credential_said, plan, nodes)
+
+
+def _issuance_plan(plan):
+    return [[[schema, prefix, ['']] for schema, prefix, _ in plan[0]]]
+
+
+def _issuance_disclosure(credential_said, plan, nodes):
     bodies = [SerderACDC(sad=disclosure_node(nodes, credential_said, prefix))
               for _, prefix, _ in plan[0]]
-    return bodies[0], bodies[1:], [[
-        [schema, prefix, ['']] for schema, prefix, _ in plan[0]
-    ]]
+    return bodies[0], bodies[1:], _issuance_plan(plan)
 
 
 def grant(vault, hab, credential_said, recipient, message=''):
     """Build a grant from the wallet's retained issuance or received evidence."""
     _require_vault(vault, hab)
+    if (batch := vault.db.bulk.get((credential_said,))) and (batch.admit or batch.stopped):
+        raise kering.ValidationError('This bulk authorization is already closed.')
     view, artifacts, plan, nodes = _credential_evidence(vault, credential_said, hab)
-    registries = list(_presentation_requirements(
-        hab.pre, recipient, credential_said, [SerderACDC(sad=sad) for sad in nodes.values()]))
+    disclosed = [SerderACDC(sad=sad) for sad in nodes.values()]
+    _check_recipient(disclosed[0], hab.pre, recipient)
+    registries = list(_presentation_requirements(hab.pre, recipient, credential_said, disclosed))
     return ipexing.grant(hab, recipient, message, origin=view['proof'], artifacts=artifacts,
                          modifiers={'dp': plan}, kind=kering.Kinds.json,
                          anchorers=[] if registries else None)
@@ -442,16 +569,22 @@ def request_registry(vault, request, hab):
     if not isinstance(regk, str) or not regk:
         raise ValueError('Invalid requested presentation registry')
     Saider(qb64=regk)
+    _check_presentation_registry(vault, hab, regk, request.pre)
+    return regk
+
+
+def _check_presentation_registry(vault, hab, regk, owner):
     worker = vault.registry_evidence
     if worker is not None and not worker.ensure(regk, hab):
+        if worker.observer_url:
+            raise credentialing.RegistryCheckPending(regk, 'fetch', 'Waiting for presentation registry evidence.')
         raise kering.MissingChainError('Presentation registry evidence is pending')
     rip = vault.rgy.store.seqEvent(regk, 0)
     if rip is None:
         raise ValueError('Presentation registry evidence is missing')
-    if rip.said != regk or rip.israid != request.pre:
+    if rip.said != regk or rip.israid != owner:
         raise ValueError('The presentation registry does not belong to the requester')
     regeventing.vet(rip=rip, db=vault.hby.db)
-    return regk
 
 
 def check_requested_registry(request, credential):
@@ -551,6 +684,260 @@ class RequestCredentialDoer(doing.DoDoer):
                 self.remove([worker])
 
 
+def _active_authorization(vault, said, hab):
+    view, _, _, nodes = _credential_evidence(vault, said, hab)
+    auth = SerderACDC(sad=view['sad'])
+    sedi.check_authorization(auth)
+    return auth, nodes, view['artifacts']
+
+
+def request_copies(vault, authorization):
+    """Start or resume a batch only at the holder's request."""
+    _require_vault(vault)
+    batch = vault.db.bulk.get((authorization,))
+    if not batch or not batch.admit or not batch.active:
+        raise ValueError('No authorized copies are waiting.')
+    batch.requested = True
+    for item in batch.pending.values():
+        item.error = ''
+    vault.db.bulk.pin((authorization,), batch)
+    vault.signals.emit_doer_event('Ipex', 'bulk_changed', {'said': authorization})
+
+
+def stop_copies(vault, authorization):
+    """Retire unused identifiers without deleting verified copies or reusing indices."""
+    _require_vault(vault)
+    batch = vault.db.bulk.get((authorization,))
+    if batch and batch.active:
+        batch.stopped = True
+        vault.db.bulk.pin((authorization,), batch)
+        for item in batch.pending.values():
+            if not item.request:
+                continue
+            said = SerderKERI(raw=item.agreement.encode()).said if item.agreement else item.request
+            record = vault.db.outbox.get((said,))
+            if record and record.status in ('pending', 'failed'):
+                vault.db.outbox.rem((said,))
+        vault.signals.emit_doer_event('Ipex', 'bulk_changed', {'said': authorization})
+
+
+def _advance_copy(vault, said, batch, aid):
+    """Follow one signed exchange without waiting for sibling acknowledgments."""
+    item = batch.pending[aid]
+    hab = vault.hby.habByPre(aid)
+    if not hab:
+        raise ValueError('The authorized identifier is no longer in this vault.')
+    db = vault.hby.db
+    if not item.request:
+        primary = credentialing.primary_core(vault, batch.primary)
+        auth, nodes, _ = _active_authorization(vault, said, vault.hby.habByPre(primary['a']['i']))
+        admit = db.exns.get((batch.admit,))
+        if not admit or admit.pre != primary['i'] or auth.iseaid != admit.pre:
+            raise kering.ValidationError('The authorization does not match the original issuer.')
+        keys = vault.db.grant_keys.get((admit.sad['p'],))
+        if not keys or not keys.salt:
+            return
+        _require_route(vault, hab, admit.pre)
+        attrs = auth.sad['a']
+        position = batch.aids.index(aid)
+        if (attrs['aids'] != batch.aids or attrs['aids'][position] != hab.pre
+                or int(attrs['index'], 16) != batch.index or auth.sad['e']['primary']['n'] != batch.primary):
+            raise kering.ValidationError('The identifier is not authorized.')
+        preg = {'preg': attrs['prds'][position]} if 'prds' in attrs else None
+        nodes.pop(said)
+        plan = _issuance_plan(_disclosure_plan(batch.primary, nodes))
+        apply, atc = ipexing.apply(hab, admit.pre, '', attrs=preg, ax=[True],
+                                   modifiers={'dp': plan},
+                                   kind=kering.Kinds.json)
+        prepare(vault, hab, apply, atc)
+        item.request = apply.said
+        vault.db.bulk.pin((said,), batch)
+        submit(vault, hab, apply, atc)
+        return
+    request = db.exns.get((item.request,))
+    if not request or request.route != '/ipex/apply' or request.pre != hab.pre:
+        raise kering.ValidationError('The saved bulk request is missing or invalid.')
+    if error := exchange_error(vault, request):
+        raise kering.ValidationError(error)
+    if not vault.db.outbox.get((item.request,)):
+        submit(vault, hab, request, b'')
+    parent = item.request
+    if item.agreement:
+        raw = item.agreement.encode()
+        agree = SerderKERI(raw=raw)
+        if not vault.db.outbox.get((agree.said,)):
+            submit(vault, hab, agree, raw[agree.size:])
+        parent = agree.said
+    reply = db.erpy.get((parent,))
+    if not reply:
+        return
+    message = db.exns.get((reply.qb64,))
+    if (not message or message.sad.get('p') != parent or message.sad['ri'] != hab.pre
+            or message.pre != request.sad['ri']):
+        raise kering.ValidationError('Unexpected reply to the bulk request.')
+    if message.route == '/ipex/offer' and not item.agreement:
+        # A presentation or metadata-only Offer must never trigger consent.
+        preview = exchanging.loadParsedNestedSubstreams(vault.hby, message.said)
+        if not preview or not sedi.is_copy(preview[0].serder.sad) or preview[0].serder.iseaid != hab.pre:
+            raise kering.ValidationError('Expected an issuance Offer for the requested copy.')
+        respond(vault, message.said, 'Agree')
+    elif message.route == '/ipex/grant' and item.agreement:
+        if not vault.db.receipts.get((hab.pre, message.said)):
+            copy = grant_credential(vault, message.said)
+            if (not sedi.is_copy(copy.sad) or copy.iseaid != hab.pre or copy.regid != item.registry
+                    or message.sad['a'] != {'m': message.sad['a'].get('m'), 'ax': [True], 'o': [copy.said]}
+                    or message.sad['q'] not in (request.sad['q'], {'dp': [[]]})):
+                raise kering.ValidationError('The Grant does not match the requested copy.')
+            respond(vault, message.said, 'Admit')
+    else:
+        raise kering.ValidationError('The issuer did not complete the requested exchange.')
+
+
+def _copy_disclosure(vault, auth, nodes, request, regid):
+    """Both parties derive the same bare copy and authority from the admitted template."""
+    primary = nodes.pop(auth.sad['e']['primary']['n'])
+    nodes.pop(auth.said)
+    attrs = auth.sad['a']
+    position = attrs['aids'].index(request.pre)
+    preg = request.sad['a'].get('preg')
+    if 'preg' in request.sad['a'] and ('prds' not in attrs or attrs['prds'][position] != preg):
+        raise kering.ValidationError('The requested presentation registry is not authorized.')
+    reserved = (auth.regid, attrs.get('rd'), primary['rd'], primary['a'].get('rd'), *attrs.get('prds', ()))
+    if not regid or regid in reserved:
+        raise kering.ValidationError('This copy must have its own registry.')
+    copy = sedi.core_copy(primary, sedi.bulk_salt(vault, auth.said), int(attrs['index'], 16) + position,
+                          request.pre, regid, preg)
+    credentialing.validate_schema(vault, copy)
+    nodes[copy.said] = copy.sad
+    return _issuance_disclosure(copy.said, _disclosure_plan(copy.said, nodes), nodes)
+
+
+def offer_copy(vault, hab, regid, apply_said):
+    """Offer only a regenerated Core for the signer of an authorized Apply."""
+    _require_vault(vault, hab)
+    request = vault.hby.db.exns.get((apply_said,))
+    if (not request or request.route != '/ipex/apply' or request.sad['ri'] != hab.pre
+            or not vault.exc.complete(apply_said) or request.sad['a'].get('ax') != [True]
+            or set(request.sad['a']) - {'m', 'ax', 'preg'}):
+        raise kering.ValidationError('Expected a signed Apply from the authorized identifier.')
+    aid = request.pre
+    assignment = vault.db.copy_authorizations.get((hab.pre, aid))
+    if not assignment:
+        raise kering.ValidationError('No accepted authorization for this identifier.')
+    auth, nodes, _ = _active_authorization(vault, assignment.authorization, hab)
+    origin, artifacts, plan = _copy_disclosure(vault, auth, nodes, request, regid)
+    if request.sad['q'] != {'dp': plan}:
+        raise kering.ValidationError('Unexpected disclosure in the signed Apply.')
+    if assignment.offer:
+        saved = vault.hby.db.exns.get((assignment.offer,))
+        if not saved or saved.sad.get('p') != apply_said or saved.sad['a']['o'] != [origin.said]:
+            raise kering.ValidationError('This identifier already has a different Offer.')
+        return submit(vault, hab, saved, b'')
+    if 'Offer' not in responses(vault, request):
+        raise kering.ValidationError('The Apply is no longer open.')
+    rip = vault.rgy.store.headEvent(regid)
+    if (not rip or rip.sn or rip.israid != hab.pre or regid not in vault.rgy.regs or regid not in vault.rgy.sitProofs
+            or any(entry.registry == regid for _, entry in vault.db.copy_authorizations.getTopItemIter())):
+        raise kering.ValidationError('This copy must have its own registry.')
+    _require_route(vault, hab, aid)
+    preg = {'preg': request.sad['a']['preg']} if 'preg' in request.sad['a'] else None
+    offer, atc = ipexing.offer(hab, '', origin, artifacts=artifacts, apply=request, attrs=preg,
+                               modifiers={'dp': plan}, ax=[True], kind=kering.Kinds.json)
+    prepare(vault, hab, offer, atc)
+    assignment.offer, assignment.registry = offer.said, regid
+    vault.db.copy_authorizations.pin((hab.pre, aid), assignment)
+    return submit(vault, hab, offer, atc)
+
+
+def issue_copy(vault, hab, agree_said):
+    """Stage the agreed copy. The issuer must finalize its SIT batch before submission."""
+    _require_vault(vault, hab)
+    agree = vault.hby.db.exns.get((agree_said,))
+    if agree is None or agree.route != '/ipex/agree' or 'Grant' not in responses(vault, agree):
+        raise kering.ValidationError('Expected a live signed Agree.')
+    assignment = vault.db.copy_authorizations.get((hab.pre, agree.pre))
+    if not assignment or agree.sad['ri'] != hab.pre or assignment.offer != agree.sad['p']:
+        raise kering.ValidationError('The Agree does not answer the authorized Offer.')
+    auth, nodes, proofs = _active_authorization(vault, assignment.authorization, hab)
+    request = _issuance_request(vault, agree)
+    copy, artifacts, plan = _copy_disclosure(vault, auth, nodes, request, assignment.registry)
+    offer = vault.hby.db.exns.get((assignment.offer,))
+    if offer.sad['a']['o'] != [copy.said]:
+        raise kering.ValidationError('The agreed credential changed.')
+    registrar = Registrar(vault.rgy)
+    proof = vault.rgy.sitProofs.get(copy.regid)
+    if not proof:
+        raise kering.MissingChainError('Waiting for the issuer to recover the child registry inclusion proof.')
+    head, published = registrar.privateHead(proof.master.said, copy.regid)
+    if not head or (not published and not head.sn):
+        raise kering.MissingChainError('Waiting for the registrar to recover the published batch.')
+    if head.sn:
+        raise kering.ValidationError('This registry has already issued a copy.')
+    grant, atc = ipexing.grant(hab, agree.pre, 'Issue copy', origin=copy,
+                               artifacts=[proofs[node.said] for node in artifacts],
+                               agree=agree, modifiers={'dp': plan}, ax=[True])
+    salt = sedi.registry_salt(sedi.bulk_salt(vault, auth.said), assignment.index, copy.regid)
+    _, update = registrar.issue(copy.regid, copy, salt=salt, slow=False)
+    return grant, atc, update
+
+
+def _verify_copy_state(vault, grant, copy):
+    """Attached proofs cannot substitute for opening the authorized child independently."""
+    store = vault.rgy.store
+    head = store.headEvent(copy.regid)
+    if not head or not head.sn:
+        raise kering.MissingChainError('Waiting for the child registry update.')
+    for sn in range(head.sn + 1):
+        event = store.seqEvent(copy.regid, sn)
+        if not event or event.said not in vault.rgy.sitProofs:
+            raise kering.MissingChainError('Waiting for verified child registry inclusion.')
+    proofs = sedi.copy_openings(vault, grant)
+    if not proofs or credentialing.credential_state(vault, copy, blinders=proofs).state != 'issued':
+        raise kering.ValidationError('The authorized registry salt does not open an issued copy.')
+
+
+def _copy_offer(vault, offer, grant=None):
+    """Bind a direct issuance to its authorized AID and exact Offer."""
+    preview = exchanging.loadParsedNestedSubstreams(vault.hby, offer.said)
+    aid = offer.sad['ri']
+    copy = preview[0].serder if preview else None
+    if grant is None and (not copy or not sedi.is_core(copy.sad) or copy.iseaid == offer.pre):
+        return None  # Ordinary presentation by a holder.
+    for (said,), batch in vault.db.bulk.getTopItemIter():
+        if aid in batch.aids:
+            break
+    else:
+        if grant is None and not sedi.is_copy(copy.sad):
+            return None
+        raise kering.ValidationError('No admitted authorization for this Core SEDI copy.')
+    item = batch.pending.get(aid)
+    if not batch.admit or not batch.active or not item:
+        raise kering.ValidationError('No active authorization for this copy.')
+    if (not copy or not item.request or offer.sad.get('p') != item.request
+            or not issuer_delivery(offer.pre, aid, copy)):
+        raise kering.ValidationError('The copy does not match the issuer Offer.')
+    primary = credentialing.primary_core(vault, batch.primary)
+    auth, nodes, _ = _active_authorization(vault, said, vault.hby.habByPre(primary['a']['i']))
+    request = vault.hby.db.exns.get((item.request,))
+    origin, artifacts, plan = _copy_disclosure(vault, auth, nodes, request, copy.regid)
+    if origin.raw != copy.raw or (grant is not None and grant.raw != origin.raw):
+        raise kering.ValidationError('The copy does not match the authorized Core SEDI.')
+    attrs = {'m': offer.sad['a'].get('m'), 'ax': [True], 'o': [origin.said]}
+    if 'rd' in copy.sad['a']:
+        attrs['preg'] = copy.sad['a']['rd']
+    if (offer.sad['a'] != attrs or offer.sad['q'] != {'dp': plan}
+            or [item.serder.said for item in preview] != [origin.said, *(node.said for node in artifacts)]):
+        raise kering.ValidationError('Unexpected terms or disclosure in the copy Offer.')
+    if (item.offer or grant is not None) and item.offer != offer.said:
+        raise kering.ValidationError('The issuer Offer changed.')
+    for _, saved in vault.db.bulk.getTopItemIter():
+        if (copy.regid in saved.registries.values()
+                or any(other.registry == copy.regid and other.offer != offer.said for other in saved.pending.values())):
+            raise kering.ValidationError('This copy must have its own registry.')
+    item.offer, item.registry = offer.said, copy.regid
+    return said, batch, item
+
+
 def start(vault, hab, recipient, action, message='', *, schema=None, credential_said=None, ax=None,
           disclosure_plan=None):
     """Start a schema request or a credential offer after explicit consent."""
@@ -590,6 +977,14 @@ def _legacy_opener_error(vault, exn, *, sending=False):
 
 def exchange_error(vault, exn, *, sending=False):
     """Explain why Keripy cannot continue or deliver this saved exchange."""
+    if (sending and exn and exn.route == '/ipex/grant' and (origins := exn.sad['a'].get('o'))
+            and (batch := vault.db.bulk.get((origins[0],))) and batch.stopped):
+        return 'This copy request was stopped.'
+    if sending and exn and exn.route == '/ipex/apply':
+        # A transport in flight at Stop can still time out and retry.
+        for _, batch in vault.db.bulk.getTopItemIter():
+            if batch.stopped and (item := batch.pending.get(exn.pre)) and item.request == exn.said:
+                return 'This copy request was stopped.'
     return _legacy_opener_error(vault, exn, sending=sending) or expiry_error(vault, exn)
 
 
@@ -668,7 +1063,8 @@ def respond(vault, said, action, message='', credential_said=None, disclosure_pl
     if action in ('Offer', 'Grant'):
         view, artifacts, plan, nodes = _credential_evidence(vault, credential_said, hab)
         issuance_request = _issuance_request(vault, prior)
-        check_requested_registry(issuance_request, SerderACDC(sad=view['sad']))
+        credential = SerderACDC(sad=view['sad'])
+        check_requested_registry(issuance_request, credential)
         request = (vault.hby.db.exns.get((prior.sad.get('p', ''),))
                    if prior.route == '/ipex/agree' else prior)
         schema = request_schema(request)
@@ -707,9 +1103,19 @@ def respond(vault, said, action, message='', credential_said=None, disclosure_pl
                                     kind=kering.Kinds.json, anchorers=[] if registries else None, **link)
     elif action == 'Agree':
         request = _issuance_request(vault, prior)
+        entry = _copy_offer(vault, prior)
         if request and 'preg' in request.sad['a'] and prior.sad['a'].get('preg') != request.sad['a']['preg']:
             raise ValueError('The offer does not confirm the requested presentation registry')
-        exn, atc = ipexing.agree(hab, message, prior, kind=kering.Kinds.json)
+        if entry and entry[2].agreement:
+            raw = entry[2].agreement.encode()
+            exn = SerderKERI(raw=raw)
+            atc = raw[exn.size:]
+        else:
+            exn, atc = ipexing.agree(hab, message, prior, kind=kering.Kinds.json)
+            if entry:
+                authorization, batch, item = entry
+                item.agreement = (exn.raw + atc).decode()
+                vault.db.bulk.pin((authorization,), batch)
     else:
         exn, atc = ipexing.spurn(hab, message, prior, kind=kering.Kinds.json)
     return submit(vault, hab, exn, atc, codes=codes)
@@ -785,8 +1191,16 @@ def iter_exchanges(vault, *, root_said=None):
         expired = (expiry_error(vault, tip)
                    if not problem and tip.route not in ('/ipex/admit', '/ipex/spurn') else None)
         problem = problem or expired or _legacy_opener_error(vault, tip) or ''
+        issuing = None
+        if (root.route == '/ipex/apply' and tip.route in ('/ipex/apply', '/ipex/agree', '/ipex/grant')
+                and tip.said not in submissions):
+            assigned = vault.db.copy_authorizations.get((sender, recipient))
+            if assigned and assigned.request == root.said:
+                issuing = assigned
+                problem = problem or assigned.error
         yield dict(root=root.said, messages=chain, sender=sender, recipient=recipient,
-                   actions=responses(vault, tip) if not problem else [], problem=problem,
+                   issuing=bool(issuing), problem=problem,
+                   actions=[] if problem or issuing or _managed_copy(vault.db, tip) else responses(vault, tip),
                    expired=bool(expired), submissions=submissions, receipts=receipts)
         if root_said is not None:
             return
@@ -813,18 +1227,57 @@ def exchanges(vault):
     return [row for row in iter_exchanges(vault) if row is not None]
 
 
-def _validate_credential(vault, credential, grant_said):
-    grant = vault.hby.db.exns.get((grant_said,))
-    check_requested_registry(_issuance_request(vault, grant), credential)
+def _validate_credential(vault, grant, credential, nests):
+    request = _issuance_request(vault, grant)
+    check_requested_registry(request, credential)
+    if sedi.schema_id(credential) == sedi.BULK_AUTH:
+        _check_recipient(credential, grant.pre, grant.sad['ri'])
+        for aid in credential.sad['a']['aids']:
+            saved = vault.db.copy_authorizations.get((grant.sad['ri'], aid))
+            if saved and saved.authorization != credential.said:
+                raise kering.ValidationError('This identifier already has a bulk authorization.')
+        edge = credential.sad['e']
+        link = edge.get('primary') if isinstance(edge, Mapping) else None
+        core = next((node.serder for node in nests if isinstance(link, Mapping) and node.serder.said == link.get('n')), None)
+        if (not core or not core.regid or sedi.schema_id(core) != sedi.BESPOKE_SOURCES['core'] or link.get('o') != 'I2I'
+                or link.get('s') != sedi.BESPOKE_SOURCES['core']
+                or core.iseaid != grant.pre or core.israid != grant.sad['ri']
+                or not isinstance(core.sad['a'], Mapping) or core.sad['a'].get('primary') is not True):
+            raise kering.ValidationError('The authorization must link the holder to the original Core SEDI.')
+        sedi.core_template(core.sad)
+        attrs = credential.sad['a']
+        start = int(attrs['index'], 16)
+        for _, assigned in vault.db.copy_authorizations.getTopItemIter(keys=(grant.sad['ri'],)):
+            if assigned.primary == core.said and assigned.authorization != credential.said and assigned.index >= start:
+                raise kering.ValidationError('The authorization reuses a Core SEDI index.')
+        # Request every branch together, then resume the same acceptance decision.
+        pending = None
+        for aid, regk in zip(attrs['aids'], attrs.get('prds', [])):
+            try:
+                _check_presentation_registry(vault, vault.hby.habByPre(grant.sad['ri']), regk, aid)
+            except credentialing.RegistryCheckPending as check:
+                pending = check
+        if pending:
+            raise pending
     prior = vault.hby.db.exns.get((grant.sad.get('p', ''),)) if grant.sad.get('p', '') else None
     if prior and prior.route == '/ipex/agree':
         prior = vault.hby.db.exns.get((prior.sad.get('p', ''),))
+    direct_copy = sedi.is_copy(credential.sad) and credential.iseaid == grant.sad['ri']
+    if direct_copy:
+        if (not request or prior is None or prior.route != '/ipex/offer'
+                or not issuer_delivery(grant.pre, grant.sad['ri'], credential)):
+            raise kering.ValidationError('A Core SEDI copy requires an authorized issuer Offer.')
+        _copy_offer(vault, prior, credential)
+        _verify_copy_state(vault, grant, credential)
     expected = request_schema(prior) if prior else None
     actual = credential.schema if isinstance(credential.schema, str) else credential.schema['$id']
     if expected and actual != expected:
         raise kering.ValidationError('The disclosed credential does not match the agreed schema')
-    for nest in exchanging.loadParsedNestedSubstreams(vault.hby, grant_said):
+    for nest in nests:
         credentialing.validate_schema(vault, nest.serder)
+        # Direct copies use the issuer's private evidence. Later presentations use the observer.
+        if direct_copy and nest.serder.said == credential.said:
+            continue  # _verify_copy_state checked this binding with only derived proofs.
         credentialing.require_registry_evidence(vault, nest.serder, vault.hby.habByPre(grant.sad['ri']))
         state = credentialing.authentication(vault, nest)
         if state['et'] not in ('issued', 'authenticated'):
@@ -857,7 +1310,7 @@ def _finish_receipt(vault, pre, grant_said, receipt, restore=False):
             or exn.sad['ri'] != grant.pre or exn.sad.get('p', '') != grant_said
             or (receipt.admit and receipt.admit != exn.said)):
         raise kering.ValidationError('Acceptance preparation is incomplete; a new exchange may be required')
-    credential = grant_credential(vault, grant_said)
+    credential, nests = grant_evidence(vault, grant_said)
     if credential.said != receipt.credential:
         raise kering.ValidationError('Acceptance does not match the grant credential')
     stream = exchanging.serializeMessage(vault.hby, exn.said)
@@ -866,7 +1319,14 @@ def _finish_receipt(vault, pre, grant_said, receipt, restore=False):
         # Inventory can commit before the final receipt write is interrupted.
         if (accepted is None or accepted.grant != grant_said
                 or accepted.admit != exn.said):
-            _validate_credential(vault, credential, grant_said)
+            try:
+                _validate_credential(vault, grant, credential, nests)
+            except credentialing.RegistryCheckPending:
+                # The scheduler can resume the signed Admit even before the outbox write.
+                if not receipt.admit or receipt.status != 'preparing':
+                    receipt.admit, receipt.status, receipt.error = exn.said, 'preparing', ''
+                    vault.db.receipts.pin((pre, grant_said), receipt)
+                raise
     receipt.admit = exn.said
     if receipt.send:
         vault.db.outbox.put((exn.said,), IpexSubmission())
@@ -878,12 +1338,24 @@ def _finish_receipt(vault, pre, grant_said, receipt, restore=False):
         # Keep the original inventory provenance when another grant contains C.
         vault.db.accepted.put((credential.said,), AcceptedCredential(grant_said, exn.said,
                                                                     helping.nowIso8601()))
+        if sedi.schema_id(credential) == sedi.BULK_AUTH:
+            attrs = credential.sad['a']
+            primary = credential.sad['e']['primary']['n']
+            for index, aid in enumerate(attrs['aids'], start=int(attrs['index'], 16)):
+                vault.db.copy_authorizations.put((pre, aid), CopyAuthorization(
+                    authorization=credential.said, primary=primary, index=index))
+    if receipt.status != 'accepted' and sedi.is_copy(credential.sad) and credential.iseaid == pre:
+        for keys, batch in vault.db.bulk.getTopItemIter():
+            if (item := batch.pending.get(pre)) and item.registry == credential.regid:
+                batch.registries[pre] = batch.pending.pop(pre).registry
+                vault.db.bulk.pin(keys, batch)
+                break
     receipt.status, receipt.error = 'accepted', ''
     vault.db.receipts.pin((pre, grant_said), receipt)
     return exn, stream[exn.size:]
 
 
-def admit(vault, hab, grant_said, message='', *, send=False):
+def admit(vault, hab, grant_said, message='', *, send=False, issue_copies=False):
     """Record consent, retain one admit and optionally authorize its delivery."""
     _require_vault(vault, hab)
     grant = vault.hby.db.exns.get((grant_said,))
@@ -900,7 +1372,7 @@ def admit(vault, hab, grant_said, message='', *, send=False):
             raise kering.ValidationError('This Grant already has a terminal reply and cannot be accepted')
     receipt = vault.db.receipts.get((hab.pre, grant_said))
     if receipt is None:
-        credential = grant_credential(vault, grant_said)
+        credential, nests = grant_evidence(vault, grant_said)
         accepted = vault.db.accepted.get((credential.said,))
         if accepted is not None and accepted.grant == grant_said:
             # Earlier V2 vaults saved acceptance without a separate receipt.
@@ -910,12 +1382,20 @@ def admit(vault, hab, grant_said, message='', *, send=False):
         if grant.sad['a'].get('ax', [False])[0] and vault.hby.db.erpy.get((grant_said,)) is None:
             if error := anchor_error(hab):
                 raise kering.ValidationError(error)
-        _validate_credential(vault, credential, grant_said)
-        receipt = GrantReceipt(credential=credential.said, send=send)
+        _validate_credential(vault, grant, credential, nests)
+        if sedi.schema_id(credential) == sedi.BULK_AUTH:
+            # A different Grant would establish a different salt for the same authorization.
+            if accepted or any(r.credential == credential.said for _, r in vault.db.receipts.getTopItemIter(keys=(hab.pre,))):
+                raise kering.ValidationError('This authorization already has a Grant. Retry the original exchange.')
+            sedi.answer_query(vault, grant, credential.regid)
+        receipt = GrantReceipt(credential=credential.said, send=send, issue_copies=issue_copies)
         # Save consent before the native builder can create an AX anchor.
         vault.db.receipts.put((hab.pre, grant_said), receipt)
         if vault.hby.db.erpy.get((grant_said,)) is None:
-            exn, atc = ipexing.admit(hab, message, grant, kind=kering.Kinds.json)
+            blinders = credentialing.grant_openings(vault, grant)
+            exn, atc = ipexing.admit(hab, message, grant, kind=kering.Kinds.json, blinders=blinders)
+            for proof in blinders:
+                vault.db.openings.put((grant.said, proof.said), proof.data)
             prepare(vault, hab, exn, atc)
     elif send and not receipt.send:
         receipt.send = True
@@ -924,7 +1404,7 @@ def admit(vault, hab, grant_said, message='', *, send=False):
     return _finish_receipt(vault, hab.pre, grant_said, receipt, restore=True)
 
 
-class IpexOutboxDoer(doing.DoDoer):
+class IpexOutboxDoer(credentialing.CredentialUpdateDoer):
     """Resume saved decisions and submit one pending message at a time."""
 
     ScanBatch = 256
@@ -933,11 +1413,182 @@ class IpexOutboxDoer(doing.DoDoer):
 
     def __init__(self, vault, **kwa):
         self.vault = vault
+        self._witness_codes = {}
         self._recovery = self._recover()
         # Finish small recoveries before the vault opens. Continue larger ones on its scheduler.
         for _ in islice(self._recovery, 4):
             pass
-        super().__init__(doers=[doing.doify(self.sendDo)], **kwa)
+        super().__init__(doers=[doing.doify(self.sendDo), doing.doify(self.bulkDo), doing.doify(self.issueDo)], **kwa)
+
+    def resume_issuance(self, request, codes=()):
+        """Resume a failed issuer operation with fresh, session-only witness codes."""
+        _require_vault(self.vault)
+        key = request.sad['ri'], request.pre
+        assignment = self.vault.db.copy_authorizations.get(key)
+        if not assignment or assignment.request != request.said or not assignment.error:
+            raise ValueError('This issuance is no longer waiting for a retry.')
+        self._witness_codes[request.said] = list(codes)
+        assignment.error = ''
+        self.vault.db.copy_authorizations.pin(key, assignment)
+        self.vault.signals.emit_doer_event('Ipex', 'saved', {'said': request.said})
+
+    def issueDo(self, tymth=None, tock=0.0, **kwa):
+        """Process only requests the issuer agreed to fulfil at authorization."""
+        vault = self.vault
+        yield self.tock
+        while not vault.closed:
+            for key in _history_keys(vault.db.copy_authorizations):
+                assignment = vault.db.copy_authorizations.get(key)
+                if assignment and assignment.request and not assignment.error:
+                    try:
+                        yield from self._issue_requested_copy(key, assignment)
+                    except (credentialing.RegistryCheckPending, PresentationBusy):
+                        pass  # Wait for the registry check or the preceding Grant's reply.
+                    except (kering.KeriError, OSError, ValueError) as ex:
+                        assignment = vault.db.copy_authorizations.get(key)
+                        assignment.error = str(ex)
+                        vault.db.copy_authorizations.pin(key, assignment)
+                        vault.signals.emit_doer_event('Ipex', 'saved', {'said': assignment.request})
+                yield self.tock
+            yield self.ScanDelay
+
+    def _issue_requested_copy(self, key, assignment):
+        vault = self.vault
+        issuer, aid = key
+        hab = vault.hby.habByPre(issuer)
+        db = vault.hby.db
+        request = db.exns.get((assignment.request,))
+        if (not request or request.pre != aid or request.sad['ri'] != issuer or not hab
+                or isinstance(hab, GroupHab) or anchor_error(hab)):
+            raise kering.ValidationError('The authorized request requires its original local issuer.')
+        if error := exchange_error(vault, request):
+            raise kering.ValidationError(error)
+        if assignment.offer:
+            reply = db.erpy.get((assignment.offer,))
+            if not reply:
+                if not vault.db.outbox.get((assignment.offer,)):
+                    offer_copy(vault, hab, assignment.registry, request.said)
+                return
+            agree = db.exns.get((reply.qb64,))
+            if not agree or agree.pre != aid or agree.sad['ri'] != issuer:
+                raise kering.ValidationError('The signed response to the copy Offer is missing.')
+            if agree.route == '/ipex/spurn':
+                assignment.request = ''
+                vault.db.copy_authorizations.pin(key, assignment)
+                return
+        _require_route(vault, hab, aid)
+        registrar = Registrar(vault.rgy)
+        if assignment.offer:
+            proof = vault.rgy.sitProofs.get(assignment.registry)
+            if not proof:
+                raise kering.MissingChainError('Missing the authorized registry inclusion.')
+            master = vault.rgy.regs[proof.master.said]
+            # Another child may still be waiting for witnesses on this master.
+            if not assignment.grant:
+                pending, _ = registrar.privateHead(master, master)
+                if pending and (status := registrar.bulkStatus(master, pending.said)) and status.batch:
+                    return
+        receiptor = vault.receiptor
+        auths = {}
+        codes = self._witness_codes.pop(request.said, [])
+        for entry in codes:
+            witness, code = entry.split(':', 1)
+            auths[witness] = f'{code}#{helping.nowIso8601()}'
+        if not assignment.offer:
+            auth, _, _ = _active_authorization(vault, assignment.authorization, hab)
+            if 'Offer' not in responses(vault, request) or not vault.exc.complete(request.said):
+                raise kering.ValidationError('Expected an open signed Apply for a copy.')
+            # Reserve independent child registries together. Issuance still requires
+            # a signed request and agreement from each individual identifier.
+            name = 'bulk-' + auth.said
+            child = None
+            children = []
+            for pos, pre in enumerate(auth.sad['a']['aids']):
+                alias = f'{name}-{pos:x}'
+                registry = vault.rgy.registryByName(alias) or registrar.makeRegistry(alias, issuer)
+                if pre == aid:
+                    child = registry
+                if registry.head is None:
+                    children.append(vault.rgy.store.event(registry.regk))
+            if child is None:
+                raise kering.ValidationError('The request signer is not authorized.')
+            if children:
+                master = vault.rgy.registryByName(name) or registrar.makeRegistry(name, issuer)
+                yield from self.anchor(master, vault.rgy.store.event(master.regk), receiptor, auths)
+                yield from self.anchor_batch(registrar, master, children, receiptor, auths)
+            elif not registrar.publishedBatches(name):
+                raise kering.MissingChainError('The issuer has not recovered this bulk registry.')
+            offer_copy(vault, hab, child.regk, request.said)
+            return
+
+        if not assignment.grant:
+            grant, atc, _ = issue_copy(vault, hab, agree.said)
+            assignment.grant = (grant.raw + atc).decode()
+            vault.db.copy_authorizations.pin(key, assignment)
+        else:
+            _active_authorization(vault, assignment.authorization, hab)
+            raw = assignment.grant.encode()
+            grant = SerderKERI(raw=raw)
+            atc = raw[grant.size:]
+            if grant.sad['p'] != agree.said or grant.pre != issuer or grant.sad['ri'] != aid:
+                raise kering.ValidationError('The retained Grant does not match this agreement.')
+        if hab.kever.wits:
+            parsed, = parsing.Parser().parse(ims=bytearray(grant.raw + atc),
+                                             processive=False, version=kering.Vrsn_2_0)
+            for _, diger in parsed.sscs:
+                anchor = db.evts.get((issuer, diger.qb64))
+                if not anchor:
+                    raise kering.MissingChainError('The signed Grant anchor is missing.')
+                yield from self.receipt(hab, anchor, receiptor, auths)
+        update, published = registrar.privateHead(master, assignment.registry)
+        if not update or update.sn != 1:
+            raise kering.MissingChainError('The staged copy issuance is missing.')
+        if not published:
+            yield from self.anchor_batch(registrar, master, [update], receiptor, auths)
+        if job := _queue(vault, hab, grant, atc, codes={issuer: codes}):
+            while not job.done:
+                yield self.tock
+            if job.error:
+                if vault.exc.complete(grant.said):
+                    return  # Recheck evidence on the saved Grant before queueing it.
+                raise ValueError(job.error)
+        credential = grant_credential(vault, grant.said)
+        opening, = sedi.copy_openings(vault, grant)
+        vault.db.issued.put((credential.said,), IssuedCredential(
+            raw=credential.raw.decode(), blinder=opening.qb64, update=update.said, created_at=grant.stamp))
+        assignment.request = assignment.grant = ''
+        assignment.credential = credential.said
+        vault.db.copy_authorizations.pin(key, assignment)
+        vault.signals.emit_doer_event('IssueCredentialDoer', 'credential_issued', {'credential_said': credential.said})
+
+    def bulkDo(self, tymth=None, tock=0.0, **kwa):
+        yield self.tock
+        while not self.vault.closed:
+            for keys in _history_keys(self.vault.db.bulk):
+                batch = self.vault.db.bulk.get(keys)
+                if not batch or not batch.requested or not batch.admit or not batch.active:
+                    yield self.tock
+                    continue
+                for aid in batch.pending:
+                    yield self.tock
+                    # A receipt or Stop may have changed the batch since the last turn.
+                    current = self.vault.db.bulk.get(keys)
+                    if not current or current.stopped:
+                        break
+                    item = current.pending.get(aid)
+                    if not item or item.error:
+                        continue
+                    try:
+                        _advance_copy(self.vault, keys[0], current, aid)
+                    except kering.MissingChainError:
+                        pass  # The evidence worker retries outstanding checks.
+                    except (kering.KeriError, ValueError, OSError) as ex:
+                        current = self.vault.db.bulk.get(keys)
+                        if aid in current.pending:
+                            current.pending[aid].error = str(ex)
+                            self.vault.db.bulk.pin(keys, current)
+                            self.vault.signals.emit_doer_event('Ipex', 'bulk_changed', {'said': keys[0]})
+            yield self.ScanDelay
 
     def _recover(self):
         vault = self.vault
@@ -959,6 +1610,8 @@ class IpexOutboxDoer(doing.DoDoer):
                 previous = receipt.status
                 try:
                     _finish_receipt(vault, *keys, receipt)
+                except credentialing.RegistryCheckPending:
+                    pass  # The outbox worker will retry after the registry check.
                 except Exception as ex:
                     receipt.error = str(ex)
                     if receipt.status != 'accepted':
@@ -1018,8 +1671,8 @@ def _due(record, now):
 class PresentIpexDoer(credentialing.CredentialUpdateDoer):
     """Bind one immutable Grant in its locally controlled presentation registries.
 
-    Returned proof material is saved before waiting for witness receipts. An
-    interrupted native staging operation is not automatically reconstructed.
+    Retain the binding before waiting for receipts so the same Grant can resume
+    without advancing its presentation registry a second time.
     """
 
     def __init__(self, vault, hab, parsed, registries, codes=None, **kwa):
@@ -1065,9 +1718,16 @@ class PresentIpexDoer(credentialing.CredentialUpdateDoer):
             for regk, registry in self.registries.items():
                 inception = self.vault.rgy.store.event(regk)
                 yield from self.anchor(registry, inception, receiptor, auths.get(registry.hab.pre, {}))
-                blinder, update = registrar.present(registry, grant=self.serder)
-                self.vault.db.presentations.pin((self.serder.said, regk),
-                                                PresentationProof(blinder.qb64, update.said))
+                key = self.serder.said, regk
+                if saved := self.vault.db.presentations.get(key):
+                    update = self.vault.rgy.store.event(saved.update)
+                    blinder = Blinder(clan=BlindState, qb64=saved.blinder)
+                    if (not update or update.regid != regk or registry.head.qb64 not in (update.said, update.sad['p'])
+                            or regeventing.vetBlind(blinder, blid=update.sad['b']) != (self.serder.said, 'presented')):
+                        raise kering.ValidationError('The saved presentation binding has changed.')
+                else:
+                    blinder, update = registrar.present(registry, grant=self.serder)
+                    self.vault.db.presentations.pin(key, PresentationProof(blinder.qb64, update.said))
                 yield from self.anchor(registry, update, receiptor, auths.get(registry.hab.pre, {}))
                 sn, _ = credentialing.regeventing.vetAnchor(update, db=self.vault.hby.db,
                                                           issuer=registry.hab.pre)
@@ -1138,8 +1798,9 @@ class SendIpexDoer(credentialing.CredentialUpdateDoer):
             wire_error = exchange_error(self.vault, self.serder, sending=True) if record else None
             if wire_error and not preparing:
                 raise kering.ValidationError(wire_error)
+            disclosure = self.serder.route == '/ipex/grant' and self.serder.sad['a'].get('o')
             if record is not None and not wire_error:
-                if self.serder.route == '/ipex/grant' and self.serder.sad['a'].get('o'):
+                if disclosure:
                     _validate_outgoing_grant(self.vault, self.hab, self.serder)
                 if consent is not None and not consent.send:
                     raise kering.ValidationError('Network delivery was not authorized')
@@ -1158,6 +1819,8 @@ class SendIpexDoer(credentialing.CredentialUpdateDoer):
                 self.vault.signals.emit_doer_event('Ipex', 'awaiting_witnesses', {'said': self.said})
                 for hab, anchor in anchors:
                     yield from self.receipt(hab, anchor, receiptor, {})
+                if disclosure:
+                    _validate_outgoing_grant(self.vault, self.hab, self.serder)
             if consent is not None:
                 accepted = consent.status == 'accepted'
                 _finish_receipt(self.vault, self.hab.pre, self.serder.sad.get('p', ''), consent)
@@ -1169,6 +1832,12 @@ class SendIpexDoer(credentialing.CredentialUpdateDoer):
                 return
             if error := exchange_error(self.vault, self.serder, sending=True):
                 raise kering.ValidationError(error)
+            if self.serder.route == '/ipex/agree':
+                _copy_offer(self.vault, self.vault.hby.db.exns.get((self.serder.sad['p'],)))
+            elif self.serder.route == '/ipex/offer':
+                assignment = self.vault.db.copy_authorizations.get((self.hab.pre, self.serder.sad['ri']))
+                if assignment and assignment.offer == self.said:
+                    _active_authorization(self.vault, assignment.authorization, self.hab)
             # Receipts may take several scheduler turns. Endpoint authority can
             # change during that wait; StreamPoster must never fall back to witnesses.
             role, endpoints = _require_route(self.vault, self.hab, self.serder.sad['ri'],
@@ -1188,11 +1857,25 @@ class SendIpexDoer(credentialing.CredentialUpdateDoer):
             from locksmith.core.remoting import identifier_introduction
             stream = bytearray().join(self.vault.hby.db.cloneDelegation(self.hab.kever, gvrsn=kering.Vrsn_2_0))
             stream.extend(identifier_introduction(self.hab, vault=self.vault))
+            authorization = None
+            if disclosure and self.vault.db.bulk.get((self.serder.sad['a']['o'][0],)):
+                authorization = grant_credential(self.vault, self.said)
+                for aid in authorization.sad['a']['aids']:
+                    holder = self.vault.hby.habByPre(aid)
+                    if not holder or not receiving_ready(self.vault, holder):
+                        raise kering.ConfigurationError('Set up a return route for each authorized identifier.')
+                    stream.extend(identifier_introduction(holder, vault=self.vault))
             for pre in dict.fromkeys(prefixes):
                 if pre == self.hab.pre:
                     continue  # Its complete introduction was already sent above.
                 stream.extend(self.hab.replay(pre=pre, gvrsn=kering.Vrsn_2_0))
+            if self.serder.route == '/ipex/admit':
+                keys = self.vault.db.grant_keys.get((self.serder.sad['p'],))
+                if keys and self.serder.sad.get('x') == self.serder.sad['p']:
+                    stream.extend(keys.stream.encode())
             stream.extend(exchanging.serializeMessage(self.vault.hby, self.said))
+            if authorization:
+                stream.extend(sedi.authorization_query(self.vault, self.serder, authorization.regid))
             if role == kering.Roles.mailbox:
                 # The mailbox requires a signed /fwd envelope for each message.
                 frames = bytearray(stream)
@@ -1233,6 +1916,11 @@ class SendIpexDoer(credentialing.CredentialUpdateDoer):
             record.status = 'submitted'
             self.vault.db.outbox.pin((self.said,), record)
             self.vault.signals.emit_doer_event('Ipex', 'transport_submitted', {'said': self.said})
+        except credentialing.RegistryCheckPending:
+            # A reopened vault must refresh evidence before it can send. The outbox
+            # will revisit this message without spending a transport attempt.
+            if claimed:
+                record.attempts -= 1
         except (OSError, httping.HTTPException, kering.KeriError, ValueError) as ex:
             if record is not None and self.vault.db.opened:
                 failure = ('blocked' if isinstance(ex, (kering.ValidationError, kering.ConfigurationError))

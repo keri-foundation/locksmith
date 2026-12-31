@@ -1,6 +1,7 @@
 """Publish registry evidence and verify observer replies against the wallet KEL."""
 import json
 import uuid
+from collections import ChainMap
 from heapq import nsmallest
 from itertools import chain
 from time import monotonic
@@ -13,11 +14,13 @@ from keri.acdc import Registrar, messaging, regeventing
 from keri.app import querying
 from keri.app.habbing import GroupHab
 from keri.app.httping import CESR_CONTENT_TYPE
-from keri.core import Diger, Number, Saider, SerderACDC, SerderKERI, eventing
+from keri.core import Blinder, Diger, Number, Saider, SerderACDC, SerderKERI, Structor, eventing
 from keri.help import helping
 
+from locksmith.core import sedi
 from locksmith.core.credentialing import CredentialUpdateDoer
 from locksmith.core.receipting import LocksmithReceiptor, reverse_kel
+from locksmith.db.basing import RegistryInclusion
 
 
 # Each history reader yields after four milliseconds of local work.
@@ -40,8 +43,32 @@ def _events(stream):
     return events
 
 
-def ingest(vault, regk, stream):
-    """Verify an observer chain before extending accepted local registry history.
+def restore_inclusions(vault):
+    """Restore branches for native verification without replaying the observer's entire tree."""
+    store = vault.rgy.store
+    for (said,), saved in vault.db.inclusions.getTopItemIter():
+        master = store.event(saved.master)
+        updates = tuple(store.event(key) for key in saved.updates)
+        if not master or not updates or None in updates:
+            continue  # No proof is usable without the complete master history.
+        blinder, = Blinder.extract(qb64=saved.blinder)
+        vault.rgy.sitProofs[said] = regeventing.SitEventProof(
+            path=tuple(part.data for part in Structor.extract(qb64=saved.path)),
+            master=master, updates=updates, blinder=blinder)
+
+
+def retain_inclusion(vault, said, proof):
+    """Persist the verified branch and its references to the shared master history."""
+    saved = RegistryInclusion(
+        master=proof.master.said, updates=[update.said for update in proof.updates],
+        path=Structor.enclose([Structor(data=part) for part in proof.path]).decode(),
+        blinder=Blinder.enclose([proof.blinder]).decode())
+    vault.db.inclusions.pin((said,), saved)
+    vault.rgy.sitProofs[said] = proof
+
+
+def ingest(vault, regk, stream, *, sit_proofs=None, copy_issuer=None):
+    """Verify a registry chain before extending accepted local registry history.
 
     A response cannot replace accepted events or roll back the known head.
     Native TEL acceptance markers are written in order after full validation.
@@ -50,7 +77,13 @@ def ingest(vault, regk, stream):
     events = _events(stream)
     if events[0].said != regk:
         raise kering.ValidationError('The observer returned a different registry')
-    state = regeventing.vet(rip=events[0], updates=events[1:], db=vault.hby.db)
+    proofs = ChainMap(sit_proofs or {}, vault.rgy.sitProofs)
+    if copy_issuer is not None:
+        if events[0].israid != copy_issuer:
+            raise kering.ValidationError('The registry issuer does not match the Offer.')
+        if len(events) < 2 or not all(proofs.get(event.said) for event in events):
+            raise kering.MissingChainError('Waiting for verified child registry inclusion.')
+    state = regeventing.vet(rip=events[0], updates=events[1:], db=vault.hby.db, sitProofs=proofs)
     store = vault.rgy.store
     accepted = list(store.baser.tels.getAllItemIter(keys=regk))
     if accepted and max(sn for _, sn, _ in accepted) > state.sn:
@@ -60,12 +93,70 @@ def ingest(vault, regk, stream):
             raise kering.ValidationError(f'Conflicting registry history at sequence {sn}')
     for event, (sn, said) in zip(events, state.anchors, strict=True):
         store.putEvent(event)
-        store.putAnchor(event.said, Number(num=sn), Diger(qb64=said))
+        if proof := proofs.get(event.said):
+            # Retain only this verified child branch and references to the shared master TEL.
+            for body in (proof.master, *proof.updates):
+                if not store.event(body.said):
+                    store.putEvent(body)
+            retain_inclusion(vault, event.said, proof)
+        else:
+            store.putAnchor(event.said, Number(num=sn), Diger(qb64=said))
         number = Number(numh=event.sad['n']).num
         if store.seqSaider(regk, number) is None:
             store.accept(regk, number, event)
     store.baser.heads.pin(keys=regk, val=Saider(qb64=state.said))
     return state
+
+
+def _private_copies(vault, *, grants=None):
+    """Block public lookup for pending children. Poll only for a matching Grant."""
+    # A mailbox frame can arrive before its Grant. Only outbound queries require one.
+    resolve = grants is None or bool(grants)
+    targets = {}
+    for _, batch in vault.db.bulk.getTopItemIter():
+        admit = (vault.hby.db.exns.get((batch.admit,))
+                 if resolve and batch.active and batch.admit else None)
+        holder = vault.hby.habByPre(admit.sad['ri']) if admit else None
+        for aid, item in batch.pending.items():
+            if not item.registry:
+                continue
+            targets[item.registry] = None
+            if holder and item.agreement and not item.error:
+                offer = vault.hby.db.exns.get((item.offer,))
+                if not offer or offer.pre != admit.pre or offer.sad['ri'] != aid:
+                    continue
+                if grants is not None:
+                    grant = grants.get(item.request)
+                    if (not grant or grant.pre != admit.pre or grant.sad['ri'] != aid
+                            or grant.sad.get('p') != SerderKERI(raw=item.agreement.encode()).said
+                            or grant.sad['a'].get('o') != offer.sad['a']['o']):
+                        continue
+                targets[item.registry] = (holder, admit.pre)
+    return targets
+
+
+def receive_copy_event(vault, message):
+    """Verify a private TEL frame only for the registry in an agreed Offer."""
+    event = SerderACDC(raw=message)
+    if (event.ilk not in ('rip', 'bup') or event.size != len(message)
+            or (event.ilk == 'rip') != (event.sn == 0)):
+        raise kering.ValidationError('Expected one registry event.')
+    regk = event.said if event.ilk == 'rip' else event.sad['rd']
+    target = _private_copies(vault).get(regk)
+    if not target:
+        return
+    store = vault.rgy.store
+    if store.seqEvent(regk, event.sn):
+        return
+    if event.ilk == 'rip':
+        if event.israid != target[1]:
+            raise kering.ValidationError('The registry issuer does not match the Offer.')
+        history = b''
+    else:
+        if not store.seqEvent(regk, event.sn - 1):
+            raise kering.MissingChainError('Waiting for the preceding registry event.')
+        history = store.cloneTel(regk)
+    ingest(vault, regk, history + event.raw)
 
 
 class RegistrySyncDoer(doing.DoDoer):
@@ -185,14 +276,17 @@ class RegistrySyncDoer(doing.DoDoer):
                 kel = yield from self._kel(reverse_kel(self.hab, signer), reverse=True)
                 if self.hab.kever.lastEst.d != signer:
                     raise kering.ValidationError('Signing keys changed while preparing the observer query')
-                query = eventing.query(pre=self.hab.pre, route='tels', query={'i': self.regk},
-                                       stamp=helping.nowIso8601(), version=kering.Vrsn_2_0)
-                signed = self.hab.endorse(query, last=True, framed=False, gvrsn=kering.Vrsn_2_0)
                 try:
                     yield from self._request(base + '/', kel, CESR_CONTENT_TYPE, method="PUT")
                 except kering.ValidationError as ex:
                     raise kering.ValidationError(
                         f'Observer signer key history could not be submitted. {ex}') from ex
+                # The observer can take longer than the query's replay window to verify the KEL.
+                if self.hab.kever.lastEst.d != signer:
+                    raise kering.ValidationError('Signing keys changed while submitting the observer key history')
+                query = eventing.query(pre=self.hab.pre, route='tels', query={'i': self.regk},
+                                       stamp=helping.nowIso8601(), version=kering.Vrsn_2_0)
+                signed = self.hab.endorse(query, last=True, framed=False, gvrsn=kering.Vrsn_2_0)
                 raw = yield from self._request(base + '/', bytes(signed), CESR_CONTENT_TYPE)
                 previous = self.vault.rgy.store.head(self.regk)
                 try:
@@ -253,14 +347,18 @@ class RegistryEvidenceDoer(doing.DoDoer):
     Work is reconstructed from issued credentials, accepted Grants, and native
     proof escrow. Successful freshness and publication checks are never carried
     across a vault reopen. Services are configured in ``hby.cf['registries']``.
+
+    An optional private_fetch(hab, issuer, regk) creates a transport doer.
+    Its result is None while pending or (TEL bytes, SIT proofs by event SAID).
     """
 
     Refresh = 60.0
     Retry = 5.0
     ConcurrentPerService = 2
 
-    def __init__(self, vault, **kwa):
+    def __init__(self, vault, *, private_fetch=None, **kwa):
         self.vault = vault
+        self.private_fetch = private_fetch
         config = (vault.hby.cf.get() or {}).get('registries', {})
         self.registrar_url = config.get('registrar')
         self.observer_url = config.get('observer')
@@ -309,7 +407,8 @@ class RegistryEvidenceDoer(doing.DoDoer):
 
     def _publications(self):
         for regk, issuer in self._issuers.items():
-            if (hab := self.vault.hby.habByPre(issuer)) is not None:
+            # Only directly sealed TELs belong on the controller publication endpoint.
+            if (hab := self.vault.hby.habByPre(issuer)) is not None and self.vault.rgy.store.anchor(regk):
                 head = self.vault.rgy.store.head(regk)
                 if head and self._published.get(regk) != head.qb64:
                     yield regk, hab, head.qb64
@@ -320,32 +419,60 @@ class RegistryEvidenceDoer(doing.DoDoer):
             return
         # Serve the oldest due request, even when new registries keep arriving.
         due = []
-        for regk, hab, head in candidates:
+        for regk, hab, detail in candidates:
             key = (operation, regk)
             eligible = self._next_attempt.setdefault(key, now)
             if key not in self._active and eligible <= now:
-                due.append((eligible, regk, hab, head))
-        for _, regk, hab, head in nsmallest(slots, due, key=lambda item: item[0]):
+                due.append((eligible, regk, hab, detail))
+        for _, regk, hab, detail in nsmallest(slots, due, key=lambda item: item[0]):
             if operation == 'fetch':
                 worker = RegistrySyncDoer(self.vault, hab, regk, observer_url=self.observer_url)
+            elif operation == 'private':
+                try:
+                    worker = self.private_fetch(hab, detail, regk)
+                except (OSError, ValueError, kering.KeriError) as ex:
+                    self.errors[regk] = str(ex)
+                    self._next_attempt[operation, regk] = now + self.Retry
+                    continue
             else:
                 worker = RegistrySyncDoer(self.vault, hab, regk, registrar_url=self.registrar_url)
-                worker.published_head = head
+                worker.published_head = detail
             self._active[operation, regk] = worker
             self.extend([worker])
+
+    def _poll_targets(self):
+        grants = {}
+        if self.private_fetch:
+            # Native proof context excludes partially signed messages in the same escrow.
+            now = helping.nowUTC()
+            for said, pending in self.vault.auxiliary.grants.items():
+                if now <= pending.deadline and self.vault.hby.db.epse.get((said,)):
+                    grants[pending.grant.sad.get('x')] = pending.grant
+        return _private_copies(self.vault, grants=grants)
 
     def _discover(self, proofs):
         from keri.peer import exchanging
 
         default = next(iter(self.vault.hby.habs.values()))
         deadline = monotonic() + ScanSeconds
+        if self.observer_url:
+            # Each accepted copy must query with its own identifier, including after restart.
+            for _, batch in self.vault.db.bulk.getTopItemIter():
+                for aid, regk in batch.registries.items():
+                    self._requests[regk] = self.vault.hby.habByPre(aid)
+                if monotonic() >= deadline:
+                    yield self.tock
+                    deadline = monotonic() + ScanSeconds
         for (regk,), _ in self.vault.rgy.baser.heads.getTopItemIter():
-            if self.observer_url:
-                self._requests.setdefault(regk, default)
-            if self.registrar_url and regk not in self._issuers:
+            if regk not in self._issuers:
                 # The registry SAID fixes the issuer. Ownership can change when a vault gains a habitat.
                 if rip := self.vault.rgy.store.seqEvent(regk, 0):
                     self._issuers[regk] = rip.israid
+            # A published tree may contain other holders' registries or precede the
+            # signed Offer. Only a known exchange can select a signer for a child.
+            if self.observer_url and self.vault.rgy.store.anchor(regk):
+                owner = self.vault.hby.habByPre(self._issuers.get(regk, ''))
+                self._requests.setdefault(regk, owner or default)
             if monotonic() >= deadline:
                 yield self.tock
                 deadline = monotonic() + ScanSeconds
@@ -366,6 +493,10 @@ class RegistryEvidenceDoer(doing.DoDoer):
                 continue
             hab = self.vault.hby.habByPre(exn.sad.get('ri', '')) or default
             for nest in exchanging.loadParsedNestedSubstreams(self.vault.hby, said):
+                # A direct copy cannot nominate a public lookup, even for an unexpected child.
+                if (exn.route == '/ipex/grant' and sedi.is_copy(nest.serder.sad)
+                        and nest.serder.iseaid == exn.sad['ri']):
+                    continue
                 for regk in required(nest.serder.sad):
                     self._requests.setdefault(regk, hab)
         self._restore_grants = False
@@ -384,6 +515,20 @@ class RegistryEvidenceDoer(doing.DoDoer):
                     operation, regk = key
                     del self._active[key]
                     self.remove([worker])
+                    if operation == 'private':
+                        target = self._poll_targets().get(regk)
+                        if not target:
+                            continue
+                        if not worker.error and worker.result is None:
+                            self.errors.pop(regk, None)
+                            self._next_attempt[key] = now + self.Refresh
+                            continue
+                        if not worker.error:
+                            try:
+                                stream, proofs = worker.result
+                                ingest(self.vault, regk, stream, sit_proofs=proofs, copy_issuer=target[1])
+                            except Exception as ex:
+                                worker.error = str(ex)
                     if worker.error:
                         self.errors[regk] = worker.error
                         self._next_attempt[key] = now + self.Retry
@@ -392,6 +537,8 @@ class RegistryEvidenceDoer(doing.DoDoer):
                         self._next_attempt[key] = now
                         if operation == 'fetch':
                             self._fetched[regk] = (worker.result.said, now)
+                        elif operation == 'private':
+                            self._next_attempt[key] = now + self.Refresh
                         else:
                             self._published[regk] = worker.published_head
                     if signals := getattr(self.vault, 'signals', None):
@@ -414,8 +561,13 @@ class RegistryEvidenceDoer(doing.DoDoer):
                     yield from self._discover(proofs)
                     next_discovery = self.tyme + 1.0
                     self._configure()  # Settings may change while discovery yields.
+                if self.observer_url or self.private_fetch:
+                    private = self._poll_targets()
+                if self.private_fetch:
+                    self._dispatch('private', ((regk, *target) for regk, target in private.items() if target), now)
                 if self.observer_url:
-                    fetches = ((regk, hab, None) for regk, hab in self._requests.items() if not self._fresh(regk, now))
+                    fetches = ((regk, hab, None) for regk, hab in self._requests.items()
+                               if hab and regk not in private and not self._fresh(regk, now))
                     self._dispatch('fetch', fetches, now)
                 if self.registrar_url:
                     self._dispatch('publish', self._publications(), now)
